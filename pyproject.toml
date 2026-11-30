@@ -10,7 +10,7 @@ requires-python = ">=3.11,<3.15"
 dependencies = [
     "lightray>=0.2.5",
     "numpy>=2.0.0",
-    "ml4gw>=0.8.5",
+    "ml4gw>=0.8.5,<0.9",
     "lightning>=2.5.0",
     "h5py>=3.10.0,<4",
     "bilby>=2.2.3,<3",
