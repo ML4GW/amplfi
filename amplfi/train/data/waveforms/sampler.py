@@ -15,8 +15,8 @@ class WaveformSampler(torch.nn.Module):
     Args:
         fduration:
             Desired length in seconds of the time domain
-            response of the whitening filter built from PSDs.
-            See `ml4gw.spectral.truncate_inverse_power_spectrum`
+            response of the whitening filter built from ASDs.
+            See `ml4gw.spectral.truncate_inverse_amplitude_spectrum`
         kernel_length:
             Length in seconds of window passed to neural network.
         sample_rate:

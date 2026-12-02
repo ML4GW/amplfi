@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 import torch
+import torch.nn.functional as F
 
 from amplfi.train.data.datasets import (
     FlowDataset,
@@ -118,4 +119,34 @@ def test_spectral_preprocessing(analysis_input, dataset_class, noiseless):
     elif dataset_class is StrainTestingDataset:
         assert extras[-1] is None
     elif dataset_class is RawStrainTestingDataset:
+        torch.testing.assert_close(extras[0], gps)
+
+
+@pytest.mark.parametrize(
+    "dataset_class", [FlowDataset, RawStrainTestingDataset]
+)
+def test_model_context_interpolates_asd_directly(
+    analysis_input, dataset_class
+):
+    strain, cross, plus = analysis_input
+    strain = strain[:1]
+    dataset = build_dataset(dataset_class, cross, plus, False)
+    analysis, expected = dataset.asd_estimator(strain)
+    if dataset_class is FlowDataset:
+        batch = [strain.clone()]
+        expected = F.interpolate(
+            expected, size=(analysis.shape[-1] // 2 + 1,), mode="linear"
+        )
+    else:
+        gps = torch.tensor([1_000_000_000.25], dtype=torch.float64)
+        batch = ([strain], gps)
+
+    whitened, actual, *extras = dataset_class.on_after_batch_transfer(
+        dataset, batch, 0
+    )
+    freqs = torch.fft.rfftfreq(whitened.shape[-1], d=1 / 256)
+    expected = F.interpolate(expected, size=(len(freqs),), mode="linear")
+    expected = expected[..., freqs > dataset.hparams.highpass]
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=0)
+    if dataset_class is RawStrainTestingDataset:
         torch.testing.assert_close(extras[0], gps)
