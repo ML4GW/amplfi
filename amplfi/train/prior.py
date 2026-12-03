@@ -1,6 +1,7 @@
 from typing import Callable, Optional
 
 import torch
+from ml4gw.distributions import UniformChirpDistance
 
 
 class AmplfiPrior:
@@ -16,7 +17,8 @@ class AmplfiPrior:
             priors:
                 A dictionary of parameter samplers that take an integer N
                 and return a tensor of shape (N, ...) representing
-                samples from the prior distribution
+                samples from the prior distribution. UniformChirpDistance
+                under 'chirp_mass' also supplies 'distance'.
             conversion_function:
                 A callable that takes a dictionary of sampled parameters
                 and returns a dictionary of waveform generation parameters
@@ -24,6 +26,29 @@ class AmplfiPrior:
         super().__init__()
         self.priors = priors
         self.conversion_function = conversion_function or (lambda x: x)
+
+        chirp_mass = priors.get("chirp_mass")
+        self.chirp_distance = (
+            chirp_mass
+            if isinstance(chirp_mass, UniformChirpDistance)
+            else None
+        )
+        if any(
+            isinstance(prior, UniformChirpDistance) and name != "chirp_mass"
+            for name, prior in priors.items()
+        ):
+            raise ValueError("UniformChirpDistance must be under 'chirp_mass'")
+        if self.chirp_distance is not None and "distance" in priors:
+            raise ValueError(
+                "UniformChirpDistance already supplies 'distance'"
+            )
+
+    @property
+    def parameter_names(self) -> list[str]:
+        names = list(self.priors)
+        if self.chirp_distance is not None:
+            names.append("distance")
+        return names
 
     def __call__(
         self,
@@ -38,9 +63,15 @@ class AmplfiPrior:
             device: Device to place the samples
         """
         # sample parameters from prior
-        parameters = {
-            k: v.sample((N,)).to(device) for k, v in self.priors.items()
-        }
+        parameters = {}
+        for name, prior in self.priors.items():
+            samples = prior.sample((N,)).to(device)
+            if prior is self.chirp_distance:
+                parameters["chirp_mass"], parameters["distance"] = (
+                    samples.unbind(-1)
+                )
+            else:
+                parameters[name] = samples
         # perform any necessary conversions
         # to from sampled parameters to
         # waveform generation parameters
@@ -57,10 +88,37 @@ class AmplfiPrior:
                 value is tensor of samples
         """
 
-        first = samples[list(samples.keys())[0]]
-        log_probs = torch.ones(len(first), device=first.device)
-        for param, tensor in samples.items():
-            log_probs += self.priors[param].log_prob(tensor).to(first.device)
+        if self.chirp_distance is not None and not {
+            "chirp_mass",
+            "distance",
+        }.issubset(samples):
+            raise ValueError(
+                "UniformChirpDistance requires both 'chirp_mass' "
+                "and 'distance'"
+            )
+
+        names = self.parameter_names
+        for name in samples:
+            if name not in names:
+                raise KeyError(name)
+
+        first = next(iter(samples.values()))
+        log_probs = torch.zeros(len(first), device=first.device)
+        for param, prior in self.priors.items():
+            if prior is self.chirp_distance:
+                pairs = torch.stack(
+                    (samples["chirp_mass"], samples["distance"]), dim=-1
+                )
+                log_probs += self._chirp_distance_log_prob(pairs)
+            elif param in samples:
+                log_probs += prior.log_prob(samples[param]).to(first.device)
+        return log_probs
+
+    def _chirp_distance_log_prob(self, pairs: torch.Tensor) -> torch.Tensor:
+        mass, distance = pairs.unbind(-1)
+        valid = torch.isfinite(mass) & (mass > 0) & torch.isfinite(distance)
+        log_probs = torch.full_like(mass, -torch.inf)
+        log_probs[valid] = self.chirp_distance.log_prob(pairs[valid])
         return log_probs
 
 

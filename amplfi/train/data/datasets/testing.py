@@ -220,7 +220,7 @@ class ParameterTestingDataset(FlowDataset):
         # by default, assume waveform generation parameters are those
         # specified in the parameter sampler parameter keys;
         # otherwise, use user passed parameters
-        prior_keys = list(self.waveform_sampler.training_prior.priors.keys())
+        prior_keys = self.waveform_sampler.training_prior.parameter_names
 
         self.waveform_generation_parameters = (
             prior_keys
