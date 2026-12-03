@@ -102,6 +102,13 @@ def joint_flow_case(request, tmp_path, monkeypatch, chirp_distance_prior):
     return model, maybe_raises, expected
 
 
+def test_flow_model_joint_prior_fit_start(joint_flow_case):
+    """Accept both joint parameters and reject missing distance before fit."""
+    model, maybe_raises, _ = joint_flow_case
+    with maybe_raises:
+        model.on_fit_start()
+
+
 def test_flow_model_joint_prior_filtering(joint_flow_case):
     """Keep scores aligned after filtering and reject missing distance."""
     model, maybe_raises, expected = joint_flow_case

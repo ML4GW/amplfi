@@ -109,6 +109,21 @@ class FlowModel(AmplfiModel):
         )
         return loss
 
+    def _validate_joint_prior(self, training_prior: "AmplfiPrior"):
+        if training_prior.chirp_distance is not None and not {
+            "chirp_mass",
+            "distance",
+        }.issubset(self.inference_params):
+            raise ValueError(
+                "UniformChirpDistance requires both 'chirp_mass' and "
+                "'distance' in inference_params"
+            )
+
+    def on_fit_start(self):
+        super().on_fit_start()
+        waveform_sampler = self.trainer.datamodule.waveform_sampler
+        self._validate_joint_prior(waveform_sampler.training_prior)
+
     def on_predict_epoch_start(self):
         self.on_test_epoch_start()
 
@@ -122,14 +137,7 @@ class FlowModel(AmplfiModel):
         # the extrinisc parameters, so log probabilites can be calculated
         waveform_sampler = self.trainer.datamodule.waveform_sampler
         training_prior = waveform_sampler.training_prior
-        if training_prior.chirp_distance is not None and not {
-            "chirp_mass",
-            "distance",
-        }.issubset(self.inference_params):
-            raise ValueError(
-                "UniformChirpDistance requires both 'chirp_mass' and "
-                "'distance' in inference_params"
-            )
+        self._validate_joint_prior(training_prior)
 
         for key in ["dec", "psi", "phi"]:
             training_prior.priors[key] = getattr(self.trainer.datamodule, key)
