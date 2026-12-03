@@ -164,6 +164,18 @@ def preprocessing_case(request, dataset, batches):
     )
 
 
+def test_estimator_returns_asd_scale(dataset, analysis_input):
+    strain, _, _ = analysis_input
+    _, asds = dataset.asd_estimator(strain)
+    sample_rate = dataset.hparams.sample_rate
+    nfft = int(dataset.hparams.fftlength * sample_rate)
+    freqs = torch.fft.rfftfreq(nfft, d=1 / sample_rate)
+    median_asd = asds[..., freqs > dataset.hparams.highpass].median().item()
+    assert 1e-24 < median_asd < 1e-20, (
+        f"Unexpected ASD scale: {median_asd:.3e}"
+    )
+
+
 def test_spectral_preprocessing(preprocessing_case):
     run, unpack_views, strain_shape, asd_shape, check_extras = (
         preprocessing_case
