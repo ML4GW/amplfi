@@ -117,6 +117,7 @@ class AmplfiPrior:
     def _chirp_distance_log_prob(self, pairs: torch.Tensor) -> torch.Tensor:
         mass, distance = pairs.unbind(-1)
         valid = torch.isfinite(mass) & (mass > 0) & torch.isfinite(distance)
+        valid &= self.chirp_distance.chirp_mass.support.check(mass)
         log_probs = torch.full_like(mass, -torch.inf)
         log_probs[valid] = self.chirp_distance.log_prob(pairs[valid])
         return log_probs

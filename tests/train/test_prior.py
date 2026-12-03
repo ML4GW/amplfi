@@ -19,7 +19,7 @@ LOG_UNIFORM_DENSITY = -math.log(CHIRP_MASS_MAX - CHIRP_MASS_MIN) - math.log(
 
 def joint_chirp_mass_prior():
     return UniformChirpDistance(
-        Uniform(CHIRP_MASS_MIN, CHIRP_MASS_MAX),
+        Uniform(CHIRP_MASS_MIN, CHIRP_MASS_MAX, validate_args=True),
         minimum=CHIRP_DISTANCE_MIN,
         maximum=CHIRP_DISTANCE_MAX,
         reference_chirp_mass=REFERENCE_CHIRP_MASS,
@@ -151,6 +151,18 @@ def test_prior_sampling_and_log_prob(mass_and_distance_prior):
             ),
             id="joint_missing_chirp_mass",
         ),
+        pytest.param(
+            (
+                {"chirp_mass": joint_chirp_mass_prior()},
+                {
+                    "chirp_mass": torch.tensor([CHIRP_MASS_MAX + 0.5]),
+                    "distance": torch.tensor([100.0]),
+                },
+                torch.tensor([-torch.inf]),
+                nullcontext(),
+            ),
+            id="joint_mass_outside_support",
+        ),
     ]
 )
 def prior_log_prob_special_case(request):
@@ -158,7 +170,7 @@ def prior_log_prob_special_case(request):
 
 
 def test_prior_log_prob_special_cases(prior_log_prob_special_case):
-    """Skip unsampled priors and reject unknown keys or partial joint pairs."""
+    """Check sample keys and score out-of-support joint masses as -inf."""
     distributions, samples, expected, maybe_raises = (
         prior_log_prob_special_case
     )
