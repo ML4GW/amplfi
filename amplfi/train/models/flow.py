@@ -172,6 +172,8 @@ class FlowModel(AmplfiModel):
         )
 
         log_prior = self.training_prior.log_prob(samples_dict)
+        # FIXME: filter_params should no longer be optional; posterior
+        # samples should always be filtered to the training prior's support.
         if self.filter_params:
             mask = torch.isfinite(log_prior)
             self._logger.info(
