@@ -90,7 +90,7 @@ class AmplfiResult(bilby.result.Result):
         ln_weights = target_probs - posterior["log_prior"].values
         weights = np.exp(ln_weights)
 
-        num_samples = len(self.posterior)
+        num_samples = len(posterior)
         reweighted_posterior = pd.DataFrame(columns=posterior.columns)
         for _ in range(max_rejection_steps):
             if len(reweighted_posterior) >= num_samples:
