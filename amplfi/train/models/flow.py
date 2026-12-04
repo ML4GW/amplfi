@@ -109,6 +109,21 @@ class FlowModel(AmplfiModel):
         )
         return loss
 
+    def _validate_joint_prior(self, training_prior: "AmplfiPrior"):
+        if training_prior.chirp_distance is not None and not {
+            "chirp_mass",
+            "distance",
+        }.issubset(self.inference_params):
+            raise ValueError(
+                "UniformChirpDistance requires both 'chirp_mass' and "
+                "'distance' in inference_params"
+            )
+
+    def on_fit_start(self):
+        super().on_fit_start()
+        waveform_sampler = self.trainer.datamodule.waveform_sampler
+        self._validate_joint_prior(waveform_sampler.training_prior)
+
     def on_predict_epoch_start(self):
         self.on_test_epoch_start()
 
@@ -122,6 +137,7 @@ class FlowModel(AmplfiModel):
         # the extrinisc parameters, so log probabilites can be calculated
         waveform_sampler = self.trainer.datamodule.waveform_sampler
         training_prior = waveform_sampler.training_prior
+        self._validate_joint_prior(training_prior)
 
         for key in ["dec", "psi", "phi"]:
             training_prior.priors[key] = getattr(self.trainer.datamodule, key)
@@ -155,12 +171,6 @@ class FlowModel(AmplfiModel):
         log_probs = log_probs.squeeze(1)
 
         descaled = self.scale(samples, reverse=True)
-        if self.filter_params:
-            descaled, mask = self.filter_parameters(descaled)
-            log_probs = log_probs[mask]
-
-        # convert samples to dictionary for
-        # calculating log probabilites
         samples_dict = dict(
             zip(
                 self.hparams.inference_params,
@@ -169,10 +179,19 @@ class FlowModel(AmplfiModel):
             )
         )
 
-        # calculate training prior probability of posterior samples
-        log_prior_of_posterior_samples = self.training_prior.log_prob(
-            samples_dict
-        )
+        log_prior = self.training_prior.log_prob(samples_dict)
+        # FIXME: filter_params should no longer be optional; posterior
+        # samples should always be filtered to the training prior's support.
+        if self.filter_params:
+            mask = torch.isfinite(log_prior)
+            self._logger.info(
+                f"Removed {(~mask).sum()}/{len(mask)} total samples "
+                "outside of prior range"
+            )
+            descaled = descaled[mask]
+            log_probs = log_probs[mask]
+            log_prior = log_prior[mask]
+            samples_dict = {k: v[mask] for k, v in samples_dict.items()}
 
         # when predicting, there will be no ground truth parameters
         injection_parameters = None
@@ -205,7 +224,7 @@ class FlowModel(AmplfiModel):
         result = self.cast_as_bilby_result(
             descaled.cpu().numpy(),
             log_probs.cpu().numpy(),
-            log_prior_of_posterior_samples.cpu().numpy(),
+            log_prior.cpu().numpy(),
             injection_parameters,
         )
 
@@ -286,48 +305,6 @@ class FlowModel(AmplfiModel):
         r.posterior["ra"] = r.posterior["phi"]
         r.posterior["log_prior"] = log_prior_probs
         return r
-
-    def filter_parameters(
-        self, parameters: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Filter the descaled parameters to keep only valid samples
-        within their boundaries.
-
-        Args:
-            descaled (torch.Tensor): The descaled parameters tensor.
-
-        Returns:
-            torch.Tensor: The filtered descaled parameters.
-        """
-        net_mask = torch.ones(
-            parameters.shape[0], dtype=bool, device=parameters.device
-        )
-        priors = self.training_prior.priors
-        for i, param in enumerate(self.inference_params):
-            samples = parameters[:, i]
-            if param in ["dec", "psi", "phi"]:
-                prior = getattr(self.trainer.datamodule, param)
-            else:
-                prior = priors[param]
-
-            mask = (prior.log_prob(samples) == float("-inf")).to(
-                samples.device
-            )
-            self._logger.debug(
-                f"Removed {mask.sum()}/{len(mask)} samples for parameter "
-                f"{param} outside of prior range"
-            )
-
-            net_mask &= ~mask
-
-        self._logger.info(
-            f"Removed {(~net_mask).sum()}/{len(net_mask)} total samples "
-            "outside of prior range"
-        )
-        parameters = parameters[net_mask]
-
-        return parameters, net_mask
 
     def configure_callbacks(self):
         callbacks = super().configure_callbacks()

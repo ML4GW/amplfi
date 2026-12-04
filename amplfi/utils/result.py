@@ -79,21 +79,24 @@ class AmplfiResult(bilby.result.Result):
         max_rejection_steps: int = 1,
     ) -> "AmplfiResult":
         reweighted_result = copy(self)
+        posterior = self.posterior[np.isfinite(self.posterior["log_prior"])]
+        if posterior.empty:
+            reweighted_result.posterior = posterior
+            return reweighted_result
+
         keys = list(target_prior.keys())
-        samples_dict = {key: self.posterior[key].values for key in keys}
+        samples_dict = {key: posterior[key].values for key in keys}
         target_probs = target_prior.ln_prob(samples_dict, axis=0)
-        ln_weights = target_probs - self.posterior["log_prior"].values
+        ln_weights = target_probs - posterior["log_prior"].values
         weights = np.exp(ln_weights)
 
-        num_samples = len(self.posterior)
-        reweighted_posterior = pd.DataFrame(columns=self.posterior.columns)
+        num_samples = len(posterior)
+        reweighted_posterior = pd.DataFrame(columns=posterior.columns)
         for _ in range(max_rejection_steps):
             if len(reweighted_posterior) >= num_samples:
                 break
 
-            samples = bilby.core.result.rejection_sample(
-                self.posterior, weights
-            )
+            samples = bilby.core.result.rejection_sample(posterior, weights)
             reweighted_posterior = pd.concat(
                 [reweighted_posterior, samples], ignore_index=True
             )
