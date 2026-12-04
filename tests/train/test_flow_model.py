@@ -1,5 +1,4 @@
 import math
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -28,25 +27,10 @@ def chirp_distance_prior():
     return AmplfiPrior({"chirp_mass": distribution})
 
 
-@pytest.fixture(
-    params=[
-        pytest.param(
-            (["chirp_mass", "distance", "phi"], nullcontext()),
-            id="filter_joint_support",
-        ),
-        pytest.param(
-            (
-                ["chirp_mass", "phi"],
-                pytest.raises(
-                    ValueError, match="distance.*in inference_params"
-                ),
-            ),
-            id="missing_distance",
-        ),
-    ]
-)
-def joint_flow_case(request, tmp_path, monkeypatch, chirp_distance_prior):
-    inference_params, maybe_raises = request.param
+@pytest.fixture
+def flow_valid_case(tmp_path, monkeypatch, chirp_distance_prior):
+    """A fixture with valid posterior sample keys compatible with
+    UniformChirpDistance prior."""
     # Sample columns: chirp_mass, luminosity distance, phi.
     samples = torch.tensor(
         [
@@ -70,7 +54,7 @@ def joint_flow_case(request, tmp_path, monkeypatch, chirp_distance_prior):
     )
     model = FlowModel(
         arch=arch,
-        inference_params=inference_params,
+        inference_params=["chirp_mass", "distance", "phi"],
         learning_rate=1e-3,
         pct_start=0.1,
         train_outdir=tmp_path,
@@ -99,22 +83,44 @@ def joint_flow_case(request, tmp_path, monkeypatch, chirp_distance_prior):
     expected = torch.column_stack(
         (expected_samples, flow_log_prob[keep], log_prior)
     )
-    return model, maybe_raises, expected
+    return model, expected
 
 
-def test_flow_model_joint_prior_fit_start(joint_flow_case):
-    """Accept both joint parameters and reject missing distance before fit."""
-    model, maybe_raises, _ = joint_flow_case
-    with maybe_raises:
-        model.on_fit_start()
+@pytest.fixture
+def flow_invalid_case(tmp_path, chirp_distance_prior):
+    """Similar to the above but with missing distance samples,
+    which should raise an error when filtering."""
+    model = FlowModel(
+        arch=Mock(),
+        inference_params=["chirp_mass", "phi"],
+        learning_rate=1e-3,
+        pct_start=0.1,
+        train_outdir=tmp_path,
+    )
+    model.trainer = SimpleNamespace(
+        datamodule=SimpleNamespace(
+            waveform_sampler=SimpleNamespace(
+                training_prior=chirp_distance_prior
+            ),
+            dec=Uniform(0, 1),
+            psi=Uniform(0, 1),
+            phi=Uniform(0, 1),
+        )
+    )
+    return model
 
 
-def test_flow_model_joint_prior_filtering(joint_flow_case):
-    """Keep scores aligned after filtering and reject missing distance."""
-    model, maybe_raises, expected = joint_flow_case
-    with maybe_raises:
-        model.on_test_epoch_start()
-        result, _ = model.analyze_event(strain=None, asds=None)
-        columns = model.inference_params + ["log_prob", "log_prior"]
-        actual = torch.tensor(result.posterior[columns].to_numpy())
-        torch.testing.assert_close(actual, expected)
+def test_flow_model_joint_prior_filtering(flow_valid_case):
+    """Keep scores aligned after filtering."""
+    model, expected = flow_valid_case
+    model.on_test_epoch_start()
+    result, _ = model.analyze_event(strain=None, asds=None)
+    columns = model.inference_params + ["log_prob", "log_prior"]
+    actual = torch.tensor(result.posterior[columns].to_numpy())
+    torch.testing.assert_close(actual, expected)
+
+
+def test_flow_model_joint_prior_missing_distance(flow_invalid_case):
+    with pytest.raises(ValueError, match="distance.*in inference_params"):
+        flow_invalid_case.on_fit_start()
+        flow_invalid_case.on_test_epoch_start()

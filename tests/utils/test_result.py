@@ -39,15 +39,6 @@ def posterior_result(training_prior):
     return AmplfiResult(posterior=posterior)
 
 
-def unchanged_weights(chirp_mass):
-    return np.ones_like(chirp_mass)
-
-
-def linear_mass_weights(chirp_mass):
-    # Ratio of the index-1 power-law PDF to the uniform PDF on the same bounds.
-    return 2 * chirp_mass / (CHIRP_MASS_MIN + CHIRP_MASS_MAX)
-
-
 @pytest.fixture(
     params=[
         pytest.param(
@@ -60,7 +51,7 @@ def linear_mass_weights(chirp_mass):
                         DISTANCE_MIN, DISTANCE_MAX
                     ),
                 },
-                unchanged_weights,
+                np.ones_like,
             ),
             id="same_as_training",
         ),
@@ -74,7 +65,7 @@ def linear_mass_weights(chirp_mass):
                         DISTANCE_MIN, DISTANCE_MAX
                     ),
                 },
-                linear_mass_weights,
+                lambda x: 2 * x / (CHIRP_MASS_MIN + CHIRP_MASS_MAX),
             ),
             id="reweighted",
         ),
