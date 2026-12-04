@@ -39,33 +39,33 @@ class WaveformProjector(torch.nn.Module):
         return responses
 
 
-class PsdEstimator(torch.nn.Module):
+class AsdEstimator(torch.nn.Module):
     """
     Module that takes a sample of data, splits it into
-    two unequal-length segments, calculates the PSD of
-    the first section, then returns this PSD along with
+    two unequal-length segments, calculates the ASD of
+    the first section, then returns this ASD along with
     the second section.
 
     Args:
         length:
             The length, in seconds, of timeseries data
             to be returned for whitening. Note that the
-            length of time used for the PSD will then be
+            length of time used for the ASD will then be
             whatever remains along first part of the time
             axis of the input.
         sample_rate:
             Rate at which input data has been sampled in Hz
         fftlength:
-            Length of FFTs to use when computing the PSD
+            Length of FFTs to use when computing the ASD
         overlap:
             Amount of overlap between FFT windows when
-            computing the PSD. Default value of `None`
+            computing the ASD. Default value of `None`
             uses `fftlength / 2`
         average:
             Method for aggregating spectra from FFT
             windows, either `"mean"` or `"median"`
         fast:
-            If `True`, use a slightly faster PSD algorithm
+            If `True`, use a slightly faster ASD algorithm
             that is inaccurate for the lowest two frequency
             bins. If you plan on highpassing later, this
             should be fine.
@@ -94,10 +94,10 @@ class PsdEstimator(torch.nn.Module):
         # it will be assumed that the 0th element corresponds
         # to true background and the 1th element corresponds
         # to injected data, in which case we'll only compute
-        # the background PSD on the former
+        # the background ASD on the former
         if X.ndim == 3 and X.size(0) == 2:
-            background = background[0]
+            background = background[:1]
 
         self.spectral_density.to(device=background.device)
-        psds = self.spectral_density(background.double())
-        return X, psds
+        asds = self.spectral_density(background.double())
+        return X, asds
