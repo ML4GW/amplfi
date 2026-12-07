@@ -1,5 +1,6 @@
 from typing import Optional
 import torch
+import torch.nn.functional as F
 
 from .base import AmplfiDataset, Tensor
 
@@ -21,7 +22,7 @@ class SimilarityDataset(AmplfiDataset):
             For the reference view, this is then injected into background.
             The augmented view is just the augmented waveform alone.
             However, the augmented signal is still whitened with the same
-            PSD as the reference view.
+            ASD as the reference view.
     """
 
     def __init__(
@@ -72,7 +73,7 @@ class SimilarityDataset(AmplfiDataset):
         return (X_ref, X_aug), asds, parameters
 
     def inject(self, X, cross, plus, parameters):
-        X, psds = self.psd_estimator(X)
+        X, asds = self.asd_estimator(X)
         dec, psi, phi = self.sample_extrinsic(X)
 
         waveforms = self.projector(dec, psi, phi, cross=cross, plus=plus)
@@ -100,22 +101,19 @@ class SimilarityDataset(AmplfiDataset):
         else:
             X_ref = X + waveforms
             X_aug = X + augmented
-        X_ref = self.whitener(X_ref, psds)
-        X_aug = self.whitener(X_aug, psds)
+        X_ref = self.whitener(X_ref, asds)
+        X_aug = self.whitener(X_aug, asds)
 
         # scale parameters
         parameters = self.scale(parameters)
 
-        # calculate asds and highpass
+        # Match the whitened strain's frequency bins and highpass the ASD.
         freqs = torch.fft.rfftfreq(
             X_ref.shape[-1], d=1 / self.hparams.sample_rate
         )
         num_freqs = len(freqs)
-        psds = torch.nn.functional.interpolate(
-            psds, size=(num_freqs,), mode="linear"
-        )
+        asds = F.interpolate(asds, size=(num_freqs,), mode="linear")
 
         mask = freqs > self.hparams.highpass
-        psds = psds[:, :, mask]
-        asds = torch.sqrt(psds)
+        asds = asds[:, :, mask]
         return [X_ref, X_aug], asds, parameters

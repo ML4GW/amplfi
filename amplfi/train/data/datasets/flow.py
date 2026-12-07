@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 
 from .base import AmplfiDataset
 from ml4gw import gw
@@ -21,7 +22,7 @@ class FlowDataset(AmplfiDataset):
         self.projector.to(self.device)
         self.whitener.to(self.device)
 
-        X, psds = self.psd_estimator(X)
+        X, asds = self.asd_estimator(X)
         dec, psi, phi = self.sample_extrinsic(X)
         waveforms = self.projector(dec, psi, phi, cross=cross, plus=plus)
 
@@ -51,31 +52,26 @@ class FlowDataset(AmplfiDataset):
         parameters = torch.vstack(parameters).T
 
         num_freqs = waveforms.shape[-1] // 2 + 1
-        psds = torch.nn.functional.interpolate(
-            psds, size=(num_freqs,), mode="linear"
-        )
+        asds = F.interpolate(asds, size=(num_freqs,), mode="linear")
         snrs = gw.compute_network_snr(
             waveforms,
-            psds,
+            asds,
             self.hparams.sample_rate,
             self.hparams.highpass,
         )
 
         X += waveforms
-        X = self.whitener(X, psds)
+        X = self.whitener(X, asds)
 
         # scale parameters
         parameters = self.scale(parameters)
 
-        # calculate asds and highpass
+        # Match the whitened strain's frequency bins and highpass the ASD.
         freqs = torch.fft.rfftfreq(X.shape[-1], d=1 / self.hparams.sample_rate)
         num_freqs = len(freqs)
-        psds = torch.nn.functional.interpolate(
-            psds, size=(num_freqs,), mode="linear"
-        )
+        asds = F.interpolate(asds, size=(num_freqs,), mode="linear")
 
         mask = freqs > self.hparams.highpass
-        psds = psds[:, :, mask]
-        asds = torch.sqrt(psds)
+        asds = asds[:, :, mask]
 
         return X, asds, parameters, snrs

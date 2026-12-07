@@ -9,7 +9,7 @@ import torch
 from ml4gw.dataloading import Hdf5TimeSeriesDataset, InMemoryDataset
 from ml4gw.transforms import ChannelWiseScaler, Whiten
 
-from ...augmentations import PsdEstimator, WaveformProjector
+from ...augmentations import AsdEstimator, WaveformProjector
 from ..utils import fs as fs_utils
 from ..utils.utils import ZippedDataset
 from amplfi.train.prior import ParameterTransformer
@@ -59,7 +59,7 @@ class AmplfiDataset(pl.LightningDataModule):
             worth of data will be cropped from the edges
             of the whitened timeseries.
         psd_length:
-            Length of data used to calculate psd in seconds
+            Length of data used to calculate the ASD in seconds
         batches_per_epoch:
             Number of batches for each training epoch.
         batch_size:
@@ -85,7 +85,7 @@ class AmplfiDataset(pl.LightningDataModule):
             Will filter the data directory to only include files that contain
             segments that overlap with this range. If `None`, use all data.
         fftlength:
-            Length of the fft used to calculate the psd.
+            Length of the FFT used to calculate the ASD.
             Defaults to `kernel_length`
         min_valid_duration:
             Minimum number of seconds of validation background data
@@ -349,7 +349,7 @@ class AmplfiDataset(pl.LightningDataModule):
         self._logger.info("Building torch Modules and transferring to device")
         window_length = self.hparams.kernel_length + self.hparams.fduration
         fftlength = self.hparams.fftlength or window_length
-        self.psd_estimator = PsdEstimator(
+        self.asd_estimator = AsdEstimator(
             window_length,
             self.hparams.sample_rate,
             fftlength,

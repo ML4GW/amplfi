@@ -262,7 +262,7 @@ requires-dist = [
     { name = "lightning", specifier = ">=2.5.0" },
     { name = "lightray", specifier = ">=0.2.5" },
     { name = "ligo-skymap", specifier = ">=2.2.2" },
-    { name = "ml4gw", specifier = ">=0.8.6,<0.9" },
+    { name = "ml4gw", specifier = ">=0.9.0,<0.10" },
     { name = "numpy", specifier = ">=2.0.0" },
     { name = "pandas", extras = ["hdf5"], specifier = ">=2.3.1" },
     { name = "s3fs", specifier = ">=2024.12.0" },
@@ -3438,7 +3438,7 @@ wheels = [
 
 [[package]]
 name = "ml4gw"
-version = "0.8.6"
+version = "0.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "h5py" },
@@ -3450,9 +3450,9 @@ dependencies = [
     { name = "torch" },
     { name = "torchaudio" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8f/49/6ec19ca323366f45875507f9298a1d1eec00a25eacb5c203b3b26b2e3107/ml4gw-0.8.6.tar.gz", hash = "sha256:23cd36dc45ed0fda31b21cebf2b0fa6d99de318749495d4a5dc77caf600d6749", size = 133504, upload-time = "2026-12-01T14:49:20.798Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5b/e8/06e1feab03266ec5118b1a10acd4ef7f304fbc707e60f009938b8595ad4f/ml4gw-0.9.0.tar.gz", hash = "sha256:28b099174b117f635ced0b186b4a17c10569875b6794b55284b3af557f5c78e5", size = 139472, upload-time = "2026-12-04T15:21:01.793Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/df/1a/e17efcefea4ec5f9a2d9d46990fa7065bae155ec9b68590be013c517aa4d/ml4gw-0.8.6-py3-none-any.whl", hash = "sha256:75f3be0f1cf8330bf6093c122e76ae3443c0bb9b852f2e182396bc63ea5653e3", size = 144661, upload-time = "2026-12-01T14:49:19.873Z" },
+    { url = "https://files.pythonhosted.org/packages/a6/f6/fdd38f7c6c541488766596bccaa7b38b19738716d47854e74d7cee5053f3/ml4gw-0.9.0-py3-none-any.whl", hash = "sha256:c226d6b09ba58cecefdf19f599c72ac39aa92309319e29801c3ff86e9d14ba6c", size = 152982, upload-time = "2026-12-04T15:21:00.635Z" },
 ]
 
 [[package]]

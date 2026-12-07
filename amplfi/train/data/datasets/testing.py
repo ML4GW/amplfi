@@ -9,6 +9,7 @@ import pandas as pd
 import h5py
 import numpy as np
 import torch
+import torch.nn.functional as F
 from astropy.time import Time
 from ml4gw.waveforms.conversion import chirp_mass_and_mass_ratio_to_components
 from amplfi.train.data.datasets import FlowDataset
@@ -162,24 +163,19 @@ class StrainTestingDataset(FlowDataset):
 
         X, parameters = batch
 
-        X, psds = self.psd_estimator(X)
-        X = self.whitener(X, psds)
+        X, asds = self.asd_estimator(X)
+        X = self.whitener(X, asds)
 
         # scale parameters
         parameters = self.scale(parameters)
 
-        # calculate asds, interpolating to size of
-        # frequency array so we can concatenate them
-        # into a single tensor for the embedding
+        # Match the whitened strain's frequency bins and highpass the ASD.
         freqs = torch.fft.rfftfreq(X.shape[-1], d=1 / self.hparams.sample_rate)
         num_freqs = len(freqs)
-        psds = torch.nn.functional.interpolate(
-            psds, size=(num_freqs,), mode="linear"
-        )
+        asds = F.interpolate(asds, size=(num_freqs,), mode="linear")
 
         mask = freqs > self.hparams.highpass
-        psds = psds[:, :, mask]
-        asds = torch.sqrt(psds)
+        asds = asds[:, :, mask]
 
         # return None for snrs, since for strain testing set
         # we don't have the raw waveforms to calculate SNRs
@@ -367,35 +363,30 @@ class ParameterTestingDataset(FlowDataset):
         ]
         parameters = torch.vstack(parameters).T
 
-        X, psds = self.psd_estimator(X)
+        X, asds = self.asd_estimator(X)
 
         num_freqs = waveforms.shape[-1] // 2 + 1
-        psds = torch.nn.functional.interpolate(
-            psds, size=(num_freqs,), mode="linear"
-        )
+        asds = F.interpolate(asds, size=(num_freqs,), mode="linear")
         snrs = gw.compute_network_snr(
             waveforms,
-            psds,
+            asds,
             self.hparams.sample_rate,
             self.hparams.highpass,
         )
 
         X += waveforms
-        X = self.whitener(X, psds)
+        X = self.whitener(X, asds)
 
         # scale parameters
         parameters = self.scale(parameters)
 
-        # calculate asds and highpass
+        # Match the whitened strain's frequency bins and highpass the ASD.
         freqs = torch.fft.rfftfreq(X.shape[-1], d=1 / self.hparams.sample_rate)
         num_freqs = len(freqs)
-        psds = torch.nn.functional.interpolate(
-            psds, size=(num_freqs,), mode="linear"
-        )
+        asds = F.interpolate(asds, size=(num_freqs,), mode="linear")
 
         mask = freqs > self.hparams.highpass
-        psds = psds[:, :, mask]
-        asds = torch.sqrt(psds)
+        asds = asds[:, :, mask]
 
         return X, asds, parameters, snrs
 
@@ -481,19 +472,15 @@ class RawStrainTestingDataset(FlowDataset):
 
         [X], gpstimes = batch
 
-        X, psds = self.psd_estimator(X)
-        X = self.whitener(X, psds)
-        psds = psds[None]
+        X, asds = self.asd_estimator(X)
+        X = self.whitener(X, asds)
 
-        # calculate asds and highpass
+        # Match the whitened strain's frequency bins and highpass the ASD.
         freqs = torch.fft.rfftfreq(X.shape[-1], d=1 / self.hparams.sample_rate)
         num_freqs = len(freqs)
-        psds = torch.nn.functional.interpolate(
-            psds, size=(num_freqs,), mode="linear"
-        )
+        asds = F.interpolate(asds, size=(num_freqs,), mode="linear")
 
         mask = freqs > self.hparams.highpass
-        psds = psds[:, :, mask]
-        asds = torch.sqrt(psds)
+        asds = asds[:, :, mask]
 
         return X, asds, gpstimes
