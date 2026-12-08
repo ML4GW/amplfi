@@ -48,7 +48,7 @@ class FlowArchitecture(torch.nn.Module):
                 if k.startswith("model.embedding_net.")
             }
             try:
-                self.embedding_net.load_state_dict(embedding_net_state_dict)
+                self._load_embedding_state_dict(embedding_net_state_dict)
             except RuntimeError:
                 logging.warning(
                     "Failed to extract model.embedding_net "
@@ -61,15 +61,23 @@ class FlowArchitecture(torch.nn.Module):
                     if k.startswith("model.embedding.")
                 }
                 try:
-                    self.embedding_net.load_state_dict(
-                        embedding_net_state_dict
-                    )
+                    self._load_embedding_state_dict(embedding_net_state_dict)
                 except RuntimeError:
                     logging.error(
                         "Failed to match keys. Double check the embedding net "
                         "keys in the checkpoint file"
                     )
                     raise
+
+    def _load_embedding_state_dict(
+        self, embedding_net_state_dict: dict[str, torch.Tensor]
+    ) -> None:
+        # ml4gw>=0.9 stores split-decimator indices as buffers; old
+        # checkpoints lack them.
+        for k, v in self.embedding_net.state_dict().items():
+            if "decimator._seg" in k and k.endswith("_idx"):
+                embedding_net_state_dict.setdefault(k, v)
+        self.embedding_net.load_state_dict(embedding_net_state_dict)
 
     def build_flow(self) -> zuko.lazy.Flow:
         raise NotImplementedError

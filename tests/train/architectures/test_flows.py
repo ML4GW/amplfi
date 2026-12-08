@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from amplfi.train.architectures.embeddings import ResNet
-from amplfi.train.architectures.flows import NSF
+from amplfi.train.architectures.flows import NSF, FlowArchitecture
 
 
 @pytest.fixture(params=[2, 10])
@@ -64,3 +64,34 @@ def test_autoregressive_flow(
     )
     log_likelihoods = flow.log_prob(data, context=strain)
     assert log_likelihoods.shape == (len(data),)
+
+
+@pytest.mark.parametrize(
+    "prefix", ["model.embedding_net.", "model.embedding."]
+)
+def test_embedding_weights_backfill_decimator_buffers(prefix, tmp_path):
+    embedding = torch.nn.Linear(1, 1, bias=False)
+    embedding.decimator = torch.nn.Module()
+    embedding.decimator.register_buffer("_seg0_idx", torch.tensor([0, 2]))
+    embedding.decimator.register_buffer("_seg1_idx", torch.tensor([4, 6]))
+
+    weight = torch.tensor([[2.0]])
+    saved_indices = torch.tensor([4, 7])
+    checkpoint = tmp_path / "embedding.ckpt"
+    torch.save(
+        {
+            "state_dict": {
+                prefix + "weight": weight,
+                prefix + "decimator._seg1_idx": saved_indices,
+            }
+        },
+        checkpoint,
+    )
+
+    flow = FlowArchitecture(1, embedding, embedding_weights=checkpoint)
+
+    torch.testing.assert_close(flow.embedding_net.weight, weight)
+    torch.testing.assert_close(
+        embedding.decimator._seg0_idx, torch.tensor([0, 2])
+    )
+    torch.testing.assert_close(embedding.decimator._seg1_idx, saved_indices)
