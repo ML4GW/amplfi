@@ -49,13 +49,8 @@ class WaveformLoader(WaveformSampler):
 
     @property
     def num_val_waveforms(self):
-        """Total number of validation waveforms across all devices"""
+        """Number of validation waveforms loaded on each device"""
         return int(self.val_frac * self.num_waveforms)
-
-    @property
-    def val_waveforms_per_device(self):
-        """Number of validation waveforms per device"""
-        return self.num_val_waveforms
 
     @property
     def num_train_waveforms(self):
