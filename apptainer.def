@@ -38,6 +38,7 @@ echo export PATH=$PATH >> /etc/profile
 
 %environment
     export PATH=/env/bin:$PATH
+    export LD_LIBRARY_PATH="/env/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     
 %runscript
 #!/bin/bash
