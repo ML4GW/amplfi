@@ -51,9 +51,10 @@ class WaveformGenerator(WaveformSampler):
         self.num_fit_params = num_fit_params
 
     def get_val_waveforms(
-        self, _rank, _world_size
+        self, _, world_size
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        parameters = self.training_prior(self.num_val_waveforms, device="cpu")
+        num_waveforms = self.num_val_waveforms // world_size
+        parameters = self.training_prior(num_waveforms, device="cpu")
         hc, hp = self(**parameters)
         return hc, hp, parameters
 

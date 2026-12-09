@@ -17,16 +17,3 @@ class ZippedDataset(torch.utils.data.IterableDataset):
 
     def __iter__(self):
         return zip(*self.datasets, strict=False)
-
-
-class RankZeroValidationLoader:
-    def __init__(self, loader, num_batches):
-        self.loader = loader
-        self.num_batches = num_batches
-
-    def __len__(self):
-        # Lightning skips the epoch hooks if the reported length is zero.
-        return self.num_batches
-
-    def __iter__(self):
-        return iter(self.loader)

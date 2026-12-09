@@ -1,5 +1,4 @@
 import logging
-import math
 import os
 import sys
 from typing import Dict, List, Optional, Sequence
@@ -12,7 +11,7 @@ from ml4gw.transforms import ChannelWiseScaler, Whiten
 
 from ...augmentations import AsdEstimator, WaveformProjector
 from ..utils import fs as fs_utils
-from ..utils.utils import RankZeroValidationLoader, ZippedDataset
+from ..utils.utils import ZippedDataset
 from amplfi.train.prior import ParameterTransformer
 from ..waveforms.sampler import WaveformSampler
 import numpy as np
@@ -131,6 +130,7 @@ class AmplfiDataset(pl.LightningDataModule):
         # I found that our testing parameters were different
         # even when using the same seed
         self._base_seed = pl.seed_everything(seed)
+        self._validation_rng = None
         self.save_hyperparameters(ignore=["waveform_sampler"])
         self.init_logging(verbose)
         self.waveform_sampler = waveform_sampler
@@ -390,11 +390,21 @@ class AmplfiDataset(pl.LightningDataModule):
         phi = self.phi.sample((N,)).to(X.device)
         return dec, psi, phi
 
-    @property
-    def rank_zero_validation(self):
-        return self.trainer.world_size > 1 and isinstance(
-            self.trainer.strategy, pl.strategies.DDPStrategy
-        )
+    def _inject_validation(self, background, cross, plus, parameters):
+        if self.trainer.world_size == 1:
+            return self.inject(background, cross, plus, parameters)
+
+        if self._validation_rng is None:
+            self._validation_rng = torch.Generator().manual_seed(
+                self._base_seed
+            )
+
+        # Distribution.sample uses the default CPU generator.
+        with torch.random.fork_rng(devices=[]):
+            torch.set_rng_state(self._validation_rng.get_state())
+            result = self.inject(background, cross, plus, parameters)
+            self._validation_rng.set_state(torch.get_rng_state())
+        return result
 
     def fit_scaler(self):
         scaler = ChannelWiseScaler(self.num_params)
@@ -438,23 +448,14 @@ class AmplfiDataset(pl.LightningDataModule):
 
         self._logger.info(f"Inferred sample rate of {sample_rate} Hz")
 
-        rank_zero_validation = (
-            stage in ["fit", "validate"] and self.rank_zero_validation
-        )
-        if rank_zero_validation:
-            # Fit shared scalers before rank zero draws validation data.
-            self.build_transforms(stage)
-
         # load validation/testing waveforms, parameters, and background
         # and build the fixed background dataset while data and augmentations
         # modules are all still on CPU.
         # get_val_waveforms should be implemented by waveform_sampler object
-        if stage in ["fit", "validate"] and (
-            not rank_zero_validation or rank == 0
-        ):
+        if stage in ["fit", "validate"]:
             self._logger.info("Loading waveforms for validation")
             cross, plus, parameters = self.waveform_sampler.get_val_waveforms(
-                rank, 1 if rank_zero_validation else world_size
+                rank, world_size
             )
             self.val_background = self.load_val_background(cross.shape[0])
             self._logger.info(f"Loaded {len(cross)} waveforms for validation")
@@ -485,15 +486,10 @@ class AmplfiDataset(pl.LightningDataModule):
             self.test_extrinsic = {key: [] for key in ["dec", "psi", "phi"]}
             self.test_waveforms = torch.stack([cross, plus], dim=0)
 
-        if rank_zero_validation:
-            size = len(self.val_parameters) if rank == 0 else 0
-            self._validation_size = self.trainer.strategy.broadcast(size)
-
         # once we've generated validation/testing waveforms on cpu,
         # build data augmentation modules
         # and transfer them to appropiate device
-        if not rank_zero_validation:
-            self.build_transforms(stage)
+        self.build_transforms(stage)
         self.transforms_to_device()
 
     def load_background(self, fnames: Sequence[str]):
@@ -549,7 +545,7 @@ class AmplfiDataset(pl.LightningDataModule):
                 if k not in ["dec", "psi", "phi"]
             ]
             parameters = {k: parameters[:, i] for i, k in enumerate(keys)}
-            strain, asds, parameters, snrs = self.inject(
+            strain, asds, parameters, snrs = self._inject_validation(
                 background, cross, plus, parameters
             )
 
@@ -610,18 +606,6 @@ class AmplfiDataset(pl.LightningDataModule):
         return dataloader
 
     def val_dataloader(self):
-        if not self.rank_zero_validation:
-            return self._validation_dataloader()
-
-        loader = (
-            self._validation_dataloader()
-            if self.trainer.is_global_zero
-            else ()
-        )
-        num_batches = math.ceil(self._validation_size / self.val_batch_size)
-        return RankZeroValidationLoader(loader, num_batches)
-
-    def _validation_dataloader(self):
         # build waveform dataloader
         cross, plus = self.val_waveforms
         waveform_dataset = torch.utils.data.TensorDataset(

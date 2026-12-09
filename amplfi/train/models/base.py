@@ -59,53 +59,6 @@ class AmplfiModel(pl.LightningModule):
     def on_train_start(self):
         self.train_outdir.mkdir(exist_ok=True, parents=True)
 
-    @property
-    def _rank_zero_validation(self):
-        return getattr(self.trainer.datamodule, "rank_zero_validation", False)
-
-    def on_validation_start(self):
-        if self._rank_zero_validation:
-            self._validation_totals = {}
-            self._validation_count = 0
-            model = self.trainer.strategy.model
-            if isinstance(model, torch.nn.parallel.DistributedDataParallel):
-                # No other rank enters the validation forward to sync buffers.
-                self._sync_validation_forward = (
-                    model.require_forward_param_sync
-                )
-                model.require_forward_param_sync = False
-
-    def _accumulate_validation_metrics(self, batch_size, **metrics):
-        self._validation_count += batch_size
-        for name, metric in metrics.items():
-            total = metric.detach().to(torch.get_default_dtype()) * batch_size
-            if name in self._validation_totals:
-                total += self._validation_totals[name]
-            self._validation_totals[name] = total
-
-    def on_validation_epoch_end(self):
-        if not self._rank_zero_validation:
-            return
-
-        model = self.trainer.strategy.model
-        if isinstance(model, torch.nn.parallel.DistributedDataParallel):
-            model.require_forward_param_sync = self._sync_validation_forward
-
-        metrics = {
-            name: (total / self._validation_count).item()
-            for name, total in self._validation_totals.items()
-        }
-        for name, mean in self.trainer.strategy.broadcast(metrics).items():
-            self.log(
-                name,
-                mean,
-                on_step=False,
-                on_epoch=True,
-                prog_bar=name == "valid_loss",
-                sync_dist=False,
-                batch_size=1,
-            )
-
     def init_logging(self, verbose):
         log_format = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
         logging.basicConfig(
