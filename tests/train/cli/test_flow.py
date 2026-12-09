@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ import pytest
 import torch
 
 from amplfi.train.data.datasets import FlowDataset
+from amplfi.train.data.waveforms.loader import WaveformLoader
 
 
 class TestAmplfiFlowCLI:
@@ -96,6 +98,7 @@ class TestAmplfiFlowCLI:
                 "--trainer.devices=2",
                 "--trainer.num_sanity_val_steps=0",
                 "--data.init_args.max_num_workers=1",
+                "--data.init_args.waveform_sampler.init_args.num_val_waveforms=9",
             ],
             cwd=out_dir,
             env={
@@ -111,26 +114,52 @@ class TestAmplfiFlowCLI:
             timeout=120,
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        for rank in range(2):
-            for split in ("train", "val"):
-                records = sorted(out_dir.glob(f"{split}-{rank}-*.txt"))
-                assert len(records) == (4 if split == "train" else 2)
-                for record in records:
-                    other = record.with_name(
-                        record.name.replace(f"-{rank}-", f"-{1 - rank}-", 1)
+        train0 = sorted(out_dir.glob("train-0-*.txt"))
+        train1 = sorted(out_dir.glob("train-1-*.txt"))
+        assert len(train0) == len(train1) == 4
+        for record0, record1 in zip(train0, train1, strict=True):
+            assert all(
+                a != b
+                for a, b in zip(
+                    record0.read_text().split(),
+                    record1.read_text().split(),
+                    strict=True,
+                )
+            )
+
+        for epoch in range(2):
+            records = [
+                [
+                    json.loads(path.read_text())
+                    for path in sorted(
+                        out_dir.glob(f"val-{rank}-{epoch}-*.json")
                     )
-                    values = record.read_text().split()
-                    other_values = other.read_text().split()
-                    if split == "val":
-                        assert values == other_values
-                    else:
-                        assert all(
-                            a != b
-                            for a, b in zip(values, other_values, strict=True)
-                        )
-        assert (out_dir / "val-0-0-2.txt").read_text() != (
-            out_dir / "val-0-1-4.txt"
-        ).read_text()
+                ]
+                for rank in range(2)
+            ]
+            for rows in records:
+                assert [row["size"] for row in rows] == [4, 4, 1]
+            for row0, row1 in zip(*records, strict=True):
+                assert row0["inputs"] == row1["inputs"]
+                assert row0["strain"] != row1["strain"]
+                assert all(
+                    a != b
+                    for a, b in zip(
+                        row0["extrinsics"], row1["extrinsics"], strict=True
+                    )
+                )
+            mean = (
+                sum(
+                    row["size"] * row["loss"]
+                    for rows in records
+                    for row in rows
+                )
+                / 18
+            )
+            loss0 = (out_dir / f"val-loss-0-{epoch}.txt").read_text()
+            loss1 = (out_dir / f"val-loss-1-{epoch}.txt").read_text()
+            assert loss0 == loss1
+            assert float(loss0) == pytest.approx(mean)
 
 
 @pytest.mark.parametrize("world_size, rank", [(1, 0), (2, 1)])
@@ -167,23 +196,48 @@ def test_training_seed(monkeypatch, world_size, rank):
 
 
 def test_single_device_validation_uses_original_rng():
+    def inject(*args):
+        return (torch.rand(4), None, None, None)
+
     data = SimpleNamespace(
-        trainer=SimpleNamespace(world_size=1),
-        inject=lambda *args: torch.rand(4),
+        trainer=SimpleNamespace(world_size=1, training=False, validating=True),
+        hparams=SimpleNamespace(inference_params=["chirp_mass"]),
+        inject=inject,
     )
+    background = torch.ones(4, 1, 2)
+    cross, plus, params = torch.ones(3, 4, 1)
+    batch = ([cross, plus, params], [background])
     with torch.random.fork_rng(devices=[]):
         generator = torch.Generator().manual_seed(42)
         torch.set_rng_state(generator.get_state())
-        expected = data.inject(None, None, None, None)
+        expected, *_ = inject(
+            background, cross, plus, {"chirp_mass": params[:, 0]}
+        )
         expected_state = torch.get_rng_state()
         torch.set_rng_state(generator.get_state())
-        actual = FlowDataset._inject_validation(data, None, None, None, None)
+        actual, *_ = FlowDataset.on_after_batch_transfer(data, batch, 0)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert torch.equal(torch.get_rng_state(), expected_state)
 
 
+def test_file_sampler_loads_same_full_validation_set_on_every_rank():
+    signals = torch.arange(12).reshape(3, 2, 2)
+    parameters = {"distance": torch.arange(3)}
+    for rank in range(2):
+        data = SimpleNamespace(
+            num_train_waveforms=5,
+            load_signals=Mock(return_value=(signals, parameters)),
+        )
+        cross, plus, params = WaveformLoader.get_val_waveforms(data, rank, 2)
+        data.load_signals.assert_called_once_with(5, None)
+        assert torch.equal(cross, signals[:, 0])
+        assert torch.equal(plus, signals[:, 1])
+        assert params is parameters
+
+
 def _ddp_probe():
     from amplfi.train.cli.flow import main
+    from amplfi.train.models.flow import FlowModel
 
     def digest(tensor):
         return hashlib.sha256(
@@ -191,25 +245,59 @@ def _ddp_probe():
         ).hexdigest()
 
     transfer = FlowDataset.on_after_batch_transfer
+    validation_step = FlowModel.validation_step
+    validation_end = FlowModel.on_validation_end
 
     def record(self, batch, dataloader_idx):
         trainer = self.trainer
         if trainer.training:
-            split = "train"
             [background] = batch
+            raw = digest(background)
         else:
-            split = "val"
-            _, [background] = batch
-        raw = digest(background)
+            [cross, plus, params], [background] = batch
+            self.validation_inputs = [
+                digest(x) for x in (cross, plus, params, background)
+            ]
         output = transfer(self, batch, dataloader_idx)
-        strain, _, parameters, _ = output
-        Path(
-            f"{split}-{trainer.global_rank}-{trainer.current_epoch}-"
-            f"{trainer.global_step}.txt"
-        ).write_text(f"{raw} {digest(strain)} {digest(parameters)}")
+        if trainer.training:
+            strain, _, parameters, _ = output
+            Path(
+                f"train-{trainer.global_rank}-{trainer.current_epoch}-"
+                f"{trainer.global_step}.txt"
+            ).write_text(f"{raw} {digest(strain)} {digest(parameters)}")
         return output
 
+    def record_validation(self, batch, batch_idx):
+        loss = validation_step(self, batch, batch_idx)
+        strain, _, parameters, _ = batch
+        split = "sanity" if self.trainer.sanity_checking else "val"
+        Path(
+            f"{split}-{self.global_rank}-{self.current_epoch}-{batch_idx}.json"
+        ).write_text(
+            json.dumps(
+                {
+                    "inputs": self.trainer.datamodule.validation_inputs,
+                    "size": len(strain),
+                    "strain": digest(strain),
+                    "extrinsics": [digest(x) for x in parameters[:, -3:].T],
+                    "loss": loss.item(),
+                }
+            )
+        )
+        return loss
+
+    def record_validation_end(self):
+        validation_end(self)
+        if not self.trainer.sanity_checking:
+            Path(
+                f"val-loss-{self.global_rank}-{self.current_epoch}.txt"
+            ).write_text(
+                str(self.trainer.callback_metrics["valid_loss"].item())
+            )
+
     FlowDataset.on_after_batch_transfer = record
+    FlowModel.validation_step = record_validation
+    FlowModel.on_validation_end = record_validation_end
     main(sys.argv[1:])
 
 

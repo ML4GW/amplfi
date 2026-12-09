@@ -55,8 +55,7 @@ class WaveformLoader(WaveformSampler):
     @property
     def val_waveforms_per_device(self):
         """Number of validation waveforms per device"""
-        world_size, _ = self.get_world_size_and_rank()
-        return self.num_val_waveforms // world_size
+        return self.num_val_waveforms
 
     @property
     def num_train_waveforms(self):
@@ -97,17 +96,11 @@ class WaveformLoader(WaveformSampler):
         )
         return self.load_signals(start, stop)
 
-    def get_val_waveforms(self):
-        """
-        Returns validation waveforms for this device
-        """
-        world_size, rank = self.get_world_size_and_rank()
-        start, stop = self.get_slice_bounds(
-            self.num_val_waveforms, world_size, rank
-        )
-        # start counting from the back for val waveforms
-        start, stop = -start, -stop or None
-        return self.load_signals(start, stop)
+    def get_val_waveforms(self, rank=0, world_size=1):
+        """Return the same held-out validation waveforms on every rank."""
+        signals, parameters = self.load_signals(self.num_train_waveforms, None)
+        cross, plus = signals.unbind(dim=1)
+        return cross, plus, parameters
 
     def get_test_waveforms(self, f, world_size, rank):
         """
