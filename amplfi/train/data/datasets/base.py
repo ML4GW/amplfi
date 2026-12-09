@@ -129,7 +129,8 @@ class AmplfiDataset(pl.LightningDataModule):
         # lightning calls this in the `trainer`, but
         # I found that our testing parameters were different
         # even when using the same seed
-        pl.seed_everything(seed)
+        self._base_seed = pl.seed_everything(seed)
+        self._validation_rng = None
         self.save_hyperparameters(ignore=["waveform_sampler"])
         self.init_logging(verbose)
         self.waveform_sampler = waveform_sampler
@@ -389,6 +390,22 @@ class AmplfiDataset(pl.LightningDataModule):
         phi = self.phi.sample((N,)).to(X.device)
         return dec, psi, phi
 
+    def _inject_validation(self, background, cross, plus, parameters):
+        if self.trainer.world_size == 1:
+            return self.inject(background, cross, plus, parameters)
+
+        if self._validation_rng is None:
+            self._validation_rng = torch.Generator().manual_seed(
+                self._base_seed
+            )
+
+        # Distribution.sample uses the default CPU generator.
+        with torch.random.fork_rng(devices=[]):
+            torch.set_rng_state(self._validation_rng.get_state())
+            result = self.inject(background, cross, plus, parameters)
+            self._validation_rng.set_state(torch.get_rng_state())
+        return result
+
     def fit_scaler(self):
         scaler = ChannelWiseScaler(self.num_params)
         parameters = self.waveform_sampler.get_fit_parameters()
@@ -528,7 +545,7 @@ class AmplfiDataset(pl.LightningDataModule):
                 if k not in ["dec", "psi", "phi"]
             ]
             parameters = {k: parameters[:, i] for i, k in enumerate(keys)}
-            strain, asds, parameters, snrs = self.inject(
+            strain, asds, parameters, snrs = self._inject_validation(
                 background, cross, plus, parameters
             )
 
@@ -550,6 +567,10 @@ class AmplfiDataset(pl.LightningDataModule):
     # ================================================ #
 
     def train_dataloader(self):
+        if self.trainer.world_size > 1:
+            seed = (self._base_seed + self.trainer.global_rank) % (2**32)
+            pl.seed_everything(seed, workers=True)
+
         # if we only have one training file
         # load it into memory and use InMemoryDataset
         if len(self.train_fnames) == 1:

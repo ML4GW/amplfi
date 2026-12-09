@@ -55,7 +55,7 @@ class SimilarityDataset(AmplfiDataset):
                 if k not in ["dec", "psi", "phi"]
             ]
             parameters = {k: parameters[:, i] for i, k in enumerate(keys)}
-            [X_ref, X_aug], asds, parameters = self.inject(
+            [X_ref, X_aug], asds, parameters = self._inject_validation(
                 background, cross, plus, parameters
             )
 
