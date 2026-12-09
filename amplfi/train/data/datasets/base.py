@@ -551,7 +551,7 @@ class AmplfiDataset(pl.LightningDataModule):
 
     def train_dataloader(self):
         if self.trainer.world_size > 1:
-            seed = (self._base_seed + self.trainer.global_rank) % (2**32)
+            seed = self._base_seed + self.trainer.global_rank
             pl.seed_everything(seed, workers=True)
 
         # if we only have one training file
