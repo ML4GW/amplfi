@@ -437,9 +437,7 @@ class AmplfiDataset(pl.LightningDataModule):
         # get_val_waveforms should be implemented by waveform_sampler object
         if stage in ["fit", "validate"]:
             self._logger.info("Loading waveforms for validation")
-            cross, plus, parameters = self.waveform_sampler.get_val_waveforms(
-                rank, world_size
-            )
+            cross, plus, parameters = self.waveform_sampler.get_val_waveforms()
             self.val_background = self.load_val_background(cross.shape[0])
             self._logger.info(f"Loaded {len(cross)} waveforms for validation")
             params = []

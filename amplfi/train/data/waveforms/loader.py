@@ -91,7 +91,7 @@ class WaveformLoader(WaveformSampler):
         )
         return self.load_signals(start, stop)
 
-    def get_val_waveforms(self, rank=0, world_size=1):
+    def get_val_waveforms(self):
         """Return the same held-out validation waveforms on every rank."""
         signals, parameters = self.load_signals(self.num_train_waveforms, None)
         cross, plus = signals.unbind(dim=1)

@@ -220,19 +220,18 @@ def test_single_device_validation_uses_original_rng():
         assert torch.equal(torch.get_rng_state(), expected_state)
 
 
-def test_file_sampler_loads_same_full_validation_set_on_every_rank():
+def test_file_sampler_loads_full_validation_set():
     signals = torch.arange(12).reshape(3, 2, 2)
     parameters = {"distance": torch.arange(3)}
-    for rank in range(2):
-        data = SimpleNamespace(
-            num_train_waveforms=5,
-            load_signals=Mock(return_value=(signals, parameters)),
-        )
-        cross, plus, params = WaveformLoader.get_val_waveforms(data, rank, 2)
-        data.load_signals.assert_called_once_with(5, None)
-        assert torch.equal(cross, signals[:, 0])
-        assert torch.equal(plus, signals[:, 1])
-        assert params is parameters
+    data = SimpleNamespace(
+        num_train_waveforms=5,
+        load_signals=Mock(return_value=(signals, parameters)),
+    )
+    cross, plus, params = WaveformLoader.get_val_waveforms(data)
+    data.load_signals.assert_called_once_with(5, None)
+    assert torch.equal(cross, signals[:, 0])
+    assert torch.equal(plus, signals[:, 1])
+    assert params is parameters
 
 
 def _ddp_probe():
