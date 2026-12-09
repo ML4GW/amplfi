@@ -98,6 +98,10 @@ class FlowModel(AmplfiModel):
         strain, asds, parameters, _ = batch
         context = (strain, asds)
         loss = self(context, parameters).mean()
+        if self._rank_zero_validation:
+            self._accumulate_validation_metrics(len(strain), valid_loss=loss)
+            return loss
+
         self.log(
             "valid_loss",
             loss,

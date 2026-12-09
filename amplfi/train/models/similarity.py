@@ -39,6 +39,16 @@ class SimilarityModel(AmplfiModel):
     def validation_step(self, batch, _):
         [ref, aug], asds, *_ = batch
         loss, (inv_loss, var_loss, cov_loss) = self((ref, asds), (aug, asds))
+        if self._rank_zero_validation:
+            self._accumulate_validation_metrics(
+                len(ref),
+                valid_loss=loss,
+                valid_var_loss=var_loss,
+                valid_cov_loss=cov_loss,
+                valid_inv_loss=inv_loss,
+            )
+            return loss
+
         self.log(
             "valid_loss", loss, on_epoch=True, prog_bar=True, sync_dist=True
         )
