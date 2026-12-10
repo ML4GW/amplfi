@@ -19,7 +19,10 @@ def _read_waveforms(file, selection, parameter_names):
 
 
 class Hdf5WaveformLoader(IterableDataset):
-    """Read random contiguous chunks from the training prefix of the bank."""
+    """Read random contiguous chunks from the training prefix of the bank.
+    The implementation is taken from
+    https://github.com/ML4GW/aframe/blob/main/projects/train/train/data/waveforms/loader.py
+    """
 
     def __init__(
         self,
@@ -90,21 +93,23 @@ class ChunkedWaveformDataset(IterableDataset):
 
 class WaveformLoader(WaveformSampler):
     """
-    Read random batches from the training prefix of an HDF5 waveform bank.
-    The remaining waveforms at the end of the file are used for validation.
+    Read waveforms from disk for training and validation.
 
     Args:
         waveform_file:
             HDF5 file with a `signals` dataset shaped (N, 2, samples)
             in cross, plus order and one (N,) dataset per intrinsic
-            inference parameter. Each polarization must contain
-            int((kernel_length + fduration) * sample_rate) samples.
+            inference parameter.
         val_frac:
             Fraction of waveforms to use for validation
         chunk_size:
             Number of consecutive training waveforms read together from disk.
         chunks_per_epoch:
             Number of random chunks available per rank each epoch.
+    Notes:
+        Each polarization must be (kernel_length + fduration) * sample_rate.
+        The waveforms all only loaded when calling the dataloader and not
+        during instantiation.
     """
 
     def __init__(
@@ -162,7 +167,9 @@ class WaveformLoader(WaveformSampler):
         return self.num_waveforms - self.num_val_waveforms
 
     def get_val_waveforms(self):
-        """Return the same held-out validation waveforms on every rank."""
+        """Return all validation waveforms. This call gives
+        an OOM is the dataset is too large for CPU memory.
+        """
         with h5py.File(self.waveform_file, "r") as f:
             return _read_waveforms(
                 f, slice(self.num_train_waveforms, None), self.parameter_names

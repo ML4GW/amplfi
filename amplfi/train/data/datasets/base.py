@@ -510,13 +510,16 @@ class AmplfiDataset(pl.LightningDataModule):
         background = next(iter(dataset))
         return background
 
-    def prepare_training_batch(self, batch, device=None):
+    def _prepare_training_batch(self, batch, device=None):
+        """This is called inside of `on_after_batch_transfer`"""
         if isinstance(self.waveform_sampler, WaveformLoader):
+            # this is the route taken when loading from disk
             if device is not None:
                 batch = self.transfer_batch_to_device(batch, device, 0)
             [background], (cross, plus, parameters) = batch
         else:
-            [background] = batch
+            # when generating waveforms on-the-fly
+            [background] = batch  # batch already on GPU
             if device is not None:
                 background = background.to(device)
             cross, plus, parameters = self.waveform_sampler.sample(background)
@@ -534,7 +537,7 @@ class AmplfiDataset(pl.LightningDataModule):
         """
         if self.trainer.training:
             strain, asds, parameters, snrs = self.inject(
-                *self.prepare_training_batch(batch)
+                *self._prepare_training_batch(batch)
             )
 
         elif self.trainer.validating or self.trainer.sanity_checking:
@@ -569,6 +572,8 @@ class AmplfiDataset(pl.LightningDataModule):
 
     def train_dataloader(self):
         if self.trainer.world_size > 1:
+            # when on >1 device, seed each rank
+            # differently to avoid each rank loading the same data
             seed = self._base_seed + self.trainer.global_rank
             pl.seed_everything(seed, workers=True)
 
@@ -605,6 +610,7 @@ class AmplfiDataset(pl.LightningDataModule):
             dataset, num_workers=self.num_workers, pin_memory=pin_memory
         )
         if isinstance(self.waveform_sampler, WaveformLoader):
+            # in case of of loading waveforms from disk
             waveform_dataloader = self.waveform_sampler.train_dataloader(
                 self.hparams.batch_size,
                 self.hparams.batches_per_epoch,
