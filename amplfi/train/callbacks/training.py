@@ -50,7 +50,7 @@ class SaveAugmentedBatch(pl.Callback):
             # and parameters to disk
             batch = next(iter(trainer.train_dataloader))
             strain, asds, parameters, snrs = datamodule.inject(
-                *datamodule.prepare_training_batch(batch, device)
+                *datamodule._prepare_training_batch(batch, device)
             )
 
             # save an example validation batch
@@ -124,7 +124,7 @@ class SaveAugmentedSimilarityBatch(pl.Callback):
             # and parameters to disk
             batch = next(iter(trainer.train_dataloader))
             [ref, aug], asds, parameters = datamodule.inject(
-                *datamodule.prepare_training_batch(batch, device)
+                *datamodule._prepare_training_batch(batch, device)
             )
 
             save_dir = trainer.logger.log_dir or trainer.logger.save_dir

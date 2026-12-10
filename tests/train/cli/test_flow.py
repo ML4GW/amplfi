@@ -14,29 +14,57 @@ import pytest
 import torch
 import yaml
 from ml4gw.dataloading import InMemoryDataset
+from ml4gw.waveforms import IMRPhenomD
+from ml4gw.waveforms.generator import TimeDomainCBCWaveformGenerator
 
 from amplfi.train.data.datasets import FlowDataset
 from amplfi.train.data.utils.utils import ZippedDataset
 from amplfi.train.data.waveforms.loader import WaveformLoader
 
 
+def _write_waveform_bank(path, frequency, signals, parameters):
+    delta_f = float(frequency[1] - frequency[0])
+    with h5py.File(path, "w") as file:
+        file.attrs.update(
+            f_min=20.0,
+            f_max=float(frequency[-1]),
+            f_ref=40.0,
+            duration=1 / delta_f,
+            delta_f=delta_f,
+        )
+        file["frequency"] = frequency.numpy()
+        for i, name in enumerate(("cross", "plus")):
+            file.create_dataset(
+                f"waveforms/{name}",
+                data=signals[:, i].numpy(),
+                chunks=(1, len(frequency)),
+            )
+        for name, values in parameters.items():
+            file[f"parameters/{name}"] = values.numpy()
+
+
 @pytest.fixture
 def waveform_bank(tmp_path):
     path = tmp_path / "waveforms.h5"
-    signals = torch.randn(
-        36, 2, 1024, generator=torch.Generator().manual_seed(7)
+    frequency = torch.arange(20.0, 240.25, 0.25, dtype=torch.float64)
+    signals = (
+        torch.randn(
+            36,
+            2,
+            len(frequency),
+            dtype=torch.complex128,
+            generator=torch.Generator().manual_seed(7),
+        )
+        * 1e-24
     )
-    signals *= 1e-22
     parameters = {
         "chirp_mass": torch.arange(36, dtype=torch.float32) + 20,
         "mass_ratio": torch.linspace(0.5, 1, 36),
+        "mass_1": torch.linspace(35, 74, 36),
+        "mass_2": torch.linspace(25, 59, 36),
+        "unused": torch.zeros(36),
     }
-    with h5py.File(path, "w") as file:
-        file.create_dataset(
-            "signals", data=signals.numpy(), chunks=(1, 2, 1024)
-        )
-        for name, values in parameters.items():
-            file[name] = values.numpy()
+    _write_waveform_bank(path, frequency, signals, parameters)
     return path, signals, parameters
 
 
@@ -305,11 +333,17 @@ def file_sampler(waveform_bank):
 def test_file_sampler_loads_full_validation_set(waveform_bank, file_sampler):
     _, signals, parameters = waveform_bank
     cross, plus, params = file_sampler.get_val_waveforms()
-    assert torch.equal(cross, signals[27:, 0])
-    assert torch.equal(plus, signals[27:, 1])
     torch.testing.assert_close(
-        params, {k: v[27:] for k, v in parameters.items()}
+        params, {k: parameters[k][27:] for k in file_sampler.parameter_names}
     )
+    expected = file_sampler.to_time_domain(
+        signals[27:, 0],
+        signals[27:, 1],
+        {k: v[27:] for k, v in parameters.items()},
+    )
+    torch.testing.assert_close((cross, plus), expected)
+    assert cross.shape == plus.shape == (9, 1024)
+    assert cross.dtype == plus.dtype == torch.float32
     with pytest.raises(NotImplementedError):
         file_sampler.get_test_waveforms()
 
@@ -334,27 +368,36 @@ def test_file_sampler_reads_and_reuses_contiguous_chunks(
         sample_rate=512,
         kernel_length=1,
         fduration=1,
-        inference_params=[*parameters, "dec"],
+        inference_params=["chirp_mass", "mass_ratio", "dec"],
     )
-    assert not reads
+    assert all(path == "/frequency" for path, _ in reads)
+    reads.clear()
     torch.testing.assert_close(
         sampler.get_fit_parameters(),
-        {k: v[:27] for k, v in parameters.items()},
+        {k: parameters[k][:27] for k in sampler.parameter_names},
     )
-    assert reads == [(f"/{k}", slice(None, 27)) for k in parameters]
+    assert reads == [
+        (f"/parameters/{k}", slice(None, 27)) for k in sampler.parameter_names
+    ]
     reads.clear()
+    read_paths = [
+        "/waveforms/cross",
+        "/waveforms/plus",
+        *(f"/parameters/{k}" for k in sampler.waveform_parameter_names),
+    ]
+    reads_per_chunk = len(read_paths)
 
     loader = sampler.train_dataloader(4, 4, num_workers=0, pin_memory=False)
     iterator = iter(loader)
     for i in range(4):
         cross, plus, params = next(iterator)
         chunk = i // 3
-        selection = reads[3 * chunk][1]
+        selection = reads[reads_per_chunk * chunk][1]
         assert 0 <= selection.start < selection.stop <= 27
         assert selection.stop - selection.start == 8
-        assert len(reads) == 3 * (chunk + 1)
-        assert reads[3 * chunk :] == [
-            (f"/{k}", selection) for k in ("signals", *parameters)
+        assert len(reads) == reads_per_chunk * (chunk + 1)
+        assert reads[reads_per_chunk * chunk :] == [
+            (path, selection) for path in read_paths
         ]
         indices = params["chirp_mass"].long() - 20
         assert len(indices.unique()) == 4
@@ -365,7 +408,11 @@ def test_file_sampler_reads_and_reuses_contiguous_chunks(
         assert torch.equal(cross, signals[indices, 0])
         assert torch.equal(plus, signals[indices, 1])
         torch.testing.assert_close(
-            params, {k: v[indices] for k, v in parameters.items()}
+            params,
+            {
+                k: parameters[k][indices]
+                for k in sampler.waveform_parameter_names
+            },
         )
     with pytest.raises(StopIteration):
         next(iterator)
@@ -391,22 +438,108 @@ def test_file_sampler_keeps_epoch_length_with_multiple_workers(file_sampler):
     assert len(batches) == len(loader) == 3
     for (raw,), (cross, plus, parameters) in batches:
         assert raw.shape == (4, 2, 1024)
-        assert cross.shape == plus.shape == (4, 1024)
+        assert cross.shape == plus.shape == (4, 881)
+        assert cross.is_complex() and plus.is_complex()
         assert len(set(parameters["chirp_mass"].tolist())) == 4
 
 
-def test_file_sampler_rejects_wrong_signal_length(waveform_bank):
-    with pytest.raises(ValueError, match=r"expected signals of shape .*2048"):
+@pytest.mark.parametrize(
+    ("attr", "value", "message"),
+    [
+        ("f_max", 300.0, r"Nyquist \(256"),
+        ("duration", 2.0, "duration must equal"),
+        ("delta_f", 0.5, "duration must equal"),
+        ("f_max", 250.0, "last bin at or below f_max"),
+    ],
+)
+def test_file_sampler_rejects_invalid_frequency_metadata(
+    waveform_bank, attr, value, message
+):
+    with h5py.File(waveform_bank[0], "r+") as file:
+        file.attrs[attr] = value
+    with pytest.raises(ValueError, match=message):
         WaveformLoader(
             waveform_file=waveform_bank[0],
             val_frac=0.25,
             chunk_size=8,
             chunks_per_epoch=3,
-            sample_rate=1024,
+            sample_rate=512,
             kernel_length=1,
             fduration=1,
             inference_params=[],
         )
+
+
+def test_file_sampler_rejects_wrong_signal_length(waveform_bank):
+    path, signals, _ = waveform_bank
+    with h5py.File(path, "r+") as file:
+        del file["waveforms/plus"]
+        file["waveforms/plus"] = signals[:, 1, :-1].numpy()
+    with pytest.raises(ValueError, match="complex datasets of matching shape"):
+        WaveformLoader(
+            waveform_file=path,
+            val_frac=0.25,
+            chunk_size=8,
+            chunks_per_epoch=3,
+            sample_rate=512,
+            kernel_length=1,
+            fduration=1,
+            inference_params=["chirp_mass", "mass_ratio", "dec"],
+        )
+
+
+def test_file_sampler_matches_cbc_conditioning(tmp_path):
+    path = tmp_path / "conditioned.h5"
+    params = {
+        name: torch.full((2,), value, dtype=torch.float64)
+        for name, value in {
+            "chirp_mass": 21.237,
+            "mass_ratio": 2 / 3,
+            "mass_1": 30.0,
+            "mass_2": 20.0,
+            "s1z": 0.0,
+            "s2z": 0.0,
+            "chi1": 0.0,
+            "chi2": 0.0,
+            "inclination": 0.3,
+            "distance": 100.0,
+            "phic": 0.2,
+        }.items()
+    }
+    generator = TimeDomainCBCWaveformGenerator(
+        IMRPhenomD(),
+        sample_rate=512,
+        duration=2,
+        f_min=20,
+        f_ref=40,
+        right_pad=0,
+    )
+    cross, plus = generator.generate_conditioned_fd_waveform(**params)
+    frequency = generator.get_frequencies(256 / (cross.shape[-1] - 1)).double()
+    _write_waveform_bank(
+        path, frequency, torch.stack([cross, plus], dim=1), params
+    )
+
+    sampler = WaveformLoader(
+        waveform_file=path,
+        val_frac=0.5,
+        chunk_size=1,
+        chunks_per_epoch=1,
+        sample_rate=512,
+        kernel_length=1,
+        fduration=1,
+        right_pad=0.125,
+        inference_params=["mass_ratio"],
+    )
+    generator.right_pad = 0.625
+    expected_cross, expected_plus = generator(**params)
+    cross, plus, _ = sampler.get_val_waveforms()
+    torch.testing.assert_close(
+        cross, expected_cross[1:].float(), atol=0, rtol=1e-6
+    )
+    torch.testing.assert_close(
+        plus, expected_plus[1:].float(), atol=0, rtol=1e-6
+    )
 
 
 @pytest.mark.parametrize(

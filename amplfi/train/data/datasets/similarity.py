@@ -41,7 +41,7 @@ class SimilarityDataset(AmplfiDataset):
     ) -> tuple[Tensor, Tensor, dict[str, Tensor], Tensor]:
         if self.trainer.training:
             [X_ref, X_aug], asds, parameters = self.inject(
-                *self.prepare_training_batch(batch)
+                *self._prepare_training_batch(batch)
             )
 
         elif self.trainer.validating or self.trainer.sanity_checking:

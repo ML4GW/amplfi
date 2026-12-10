@@ -517,6 +517,9 @@ class AmplfiDataset(pl.LightningDataModule):
             if device is not None:
                 batch = self.transfer_batch_to_device(batch, device, 0)
             [background], (cross, plus, parameters) = batch
+            cross, plus = self.waveform_sampler.to_time_domain(
+                cross, plus, parameters
+            )
         else:
             # when generating waveforms on-the-fly
             [background] = batch  # batch already on GPU
