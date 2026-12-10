@@ -122,7 +122,9 @@ class FlowModel(AmplfiModel):
     def on_fit_start(self):
         super().on_fit_start()
         waveform_sampler = self.trainer.datamodule.waveform_sampler
-        self._validate_joint_prior(waveform_sampler.training_prior)
+        training_prior = getattr(waveform_sampler, "training_prior", None)
+        if training_prior is not None:
+            self._validate_joint_prior(training_prior)
 
     def on_predict_epoch_start(self):
         self.on_test_epoch_start()

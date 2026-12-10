@@ -5,6 +5,7 @@ import shutil
 import h5py
 import lightning.pytorch as pl
 import s3fs
+from lightning.fabric.utilities.apply_func import move_data_to_device
 from lightning.pytorch.cli import SaveConfigCallback
 from lightning.pytorch.loggers import WandbLogger
 from lightning.pytorch.utilities import grad_norm
@@ -48,12 +49,11 @@ class SaveAugmentedBatch(pl.Callback):
 
             # build and save an example training batch
             # and parameters to disk
-            [X] = next(iter(trainer.train_dataloader))
-            X = X.to(device)
-
-            cross, plus, parameters = datamodule.waveform_sampler.sample(X)
+            batch = move_data_to_device(
+                next(iter(trainer.train_dataloader)), device
+            )
             strain, asds, parameters, snrs = datamodule.inject(
-                X, cross, plus, parameters
+                *datamodule.prepare_training_batch(batch)
             )
 
             # save an example validation batch
@@ -125,12 +125,11 @@ class SaveAugmentedSimilarityBatch(pl.Callback):
             device = pl_module.device
             # build and save an example training batch
             # and parameters to disk
-            [X] = next(iter(trainer.train_dataloader))
-            X = X.to(device)
-
-            cross, plus, parameters = datamodule.waveform_sampler.sample(X)
+            batch = move_data_to_device(
+                next(iter(trainer.train_dataloader)), device
+            )
             [ref, aug], asds, parameters = datamodule.inject(
-                X, cross, plus, parameters
+                *datamodule.prepare_training_batch(batch)
             )
 
             save_dir = trainer.logger.log_dir or trainer.logger.save_dir

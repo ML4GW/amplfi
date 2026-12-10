@@ -1,28 +1,67 @@
+import random
+from itertools import islice
 from pathlib import Path
 
 import h5py
 import torch
+from ml4gw.dataloading import InMemoryDataset
+from torch.utils.data import IterableDataset, get_worker_info
 
 from .sampler import WaveformSampler
 
 
-def x_per_y(x, y):
-    return int((x - 1) // y) + 1
+def _read_waveforms(file, selection, parameter_names):
+    signals = torch.as_tensor(file["signals"][selection], dtype=torch.float32)
+    cross, plus = signals.unbind(dim=1)
+    parameters = {
+        name: torch.as_tensor(file[name][selection], dtype=torch.float32)
+        for name in parameter_names
+    }
+    return cross, plus, parameters
+
+
+class FileWaveformTrainingDataset(IterableDataset):
+    def __init__(
+        self, background, waveform_file, parameter_names, num_waveforms
+    ):
+        self.background = background
+        self.waveform_file = waveform_file
+        self.parameter_names = parameter_names
+        self.num_waveforms = num_waveforms
+
+    def __len__(self):
+        return len(self.background)
+
+    def __iter__(self):
+        background = iter(self.background)
+        worker = get_worker_info()
+        # Unlike the HDF5 background loader, InMemoryDataset isn't sharded.
+        if worker is not None and isinstance(self.background, InMemoryDataset):
+            batches, remainder = divmod(len(self), worker.num_workers)
+            background = islice(background, batches + (worker.id < remainder))
+
+        with h5py.File(self.waveform_file, "r") as file:
+            for batch in background:
+                indices = sorted(
+                    random.sample(range(self.num_waveforms), len(batch))
+                )
+                yield (
+                    batch,
+                    _read_waveforms(file, indices, self.parameter_names),
+                )
 
 
 class WaveformLoader(WaveformSampler):
     """
-    Torch module for loading waveforms from disk,
-    performing train/val/test split, and sampling
-    them during training.
-
-    TODO: modify this to sample waveforms from disk, taking
-    an index sampler object so that DDP training can sample
-    different waveforms for each device.
+    Read random batches from the training prefix of an HDF5 waveform bank.
+    The remaining waveforms at the end of the file are used for validation.
 
     Args:
         waveform_file:
-            Path to the HDF5 file containing the waveforms
+            HDF5 file with a `signals` dataset shaped (N, 2, samples)
+            in cross, plus order and one (N,) dataset per intrinsic
+            inference parameter. Each polarization must contain
+            int((kernel_length + fduration) * sample_rate) samples.
         val_frac:
             Fraction of waveforms to use for validation
     """
@@ -37,15 +76,27 @@ class WaveformLoader(WaveformSampler):
         super().__init__(*args, **kwargs)
         self.val_frac = val_frac
         self.waveform_file = waveform_file
+        self.parameter_names = [
+            name
+            for name in self.inference_params
+            if name not in ("dec", "psi", "phi")
+        ]
 
         with h5py.File(waveform_file) as f:
-            self.num_waveforms = len(f["signals"])
-
-        self.waveform_file = waveform_file
-        (
-            self.train_waveforms,
-            self.train_parameters,
-        ) = self.get_train_waveforms()
+            shape = f["signals"].shape
+            size = int(self.duration * self.sample_rate)
+            if len(shape) != 3 or shape[1:] != (2, size):
+                raise ValueError(
+                    f"{waveform_file}: expected signals of shape "
+                    f"(N, 2, {size}) for injection (cross, plus), got {shape}"
+                )
+            self.num_waveforms = shape[0]
+            for name in self.parameter_names:
+                if name not in f or f[name].shape != (self.num_waveforms,):
+                    raise ValueError(
+                        f"{waveform_file}: expected parameter {name!r} "
+                        f"with shape ({self.num_waveforms},)"
+                    )
 
     @property
     def num_val_waveforms(self):
@@ -57,75 +108,31 @@ class WaveformLoader(WaveformSampler):
         """Total number of training waveforms"""
         return self.num_waveforms - self.num_val_waveforms
 
-    def load_signals(self, start, stop):
-        """
-        Load signals and parameters of specified indices from the dataset
-        """
-        with h5py.File(self.waveform_file) as f:
-            signals = torch.Tensor(f["signals"][start:stop])
-            parameters = {}
-            for parameter in self.inference_params:
-                parameters[parameter] = torch.Tensor(f[parameter][start:stop])
-
-        return signals, parameters
-
-    def get_slice_bounds(self, total, world_size, rank) -> tuple[int, int]:
-        """
-        Determine waveform indices to load for this device
-        given our rank and world size
-        """
-        per_dev = x_per_y(abs(total), world_size)
-        start = rank * per_dev
-        stop = (rank + 1) * per_dev
-        return start, stop
-
-    def get_train_waveforms(
-        self,
-    ):
-        """
-        Returns train waveforms for this device
-        """
-        world_size, rank = self.get_world_size_and_rank()
-        start, stop = self.get_slice_bounds(
-            self.num_train_waveforms, world_size, rank
-        )
-        return self.load_signals(start, stop)
-
     def get_val_waveforms(self):
         """Return the same held-out validation waveforms on every rank."""
-        signals, parameters = self.load_signals(self.num_train_waveforms, None)
-        cross, plus = signals.unbind(dim=1)
-        return cross, plus, parameters
+        with h5py.File(self.waveform_file, "r") as f:
+            return _read_waveforms(
+                f, slice(self.num_train_waveforms, None), self.parameter_names
+            )
 
-    def get_test_waveforms(self, f, world_size, rank):
-        """
-        Load test waveforms
-        """
-        return
+    def get_fit_parameters(self):
+        with h5py.File(self.waveform_file, "r") as f:
+            return {
+                name: torch.as_tensor(
+                    f[name][: self.num_train_waveforms], dtype=torch.float32
+                )
+                for name in self.parameter_names
+            }
 
-    def slice_waveforms(self, waveforms: torch.Tensor):
-        """
-        Slice waveforms to the desired length;
-        **NOTE** it is assumed here that waveforms are centered;
-        """
-        center = waveforms.shape[-1] // 2
-        half = self.waveform_length // 2
-        start, stop = center - half, center + half
-        return waveforms[:, start:stop]
-
-    def sample(self, X):
-        """
-        Sample method for generating training waveforms
-        """
-        N = X.shape[0]
-
-        idx = torch.randperm(len(self.train_waveforms))[:N]
-        waveforms = self.train_waveforms[idx]
-        parameters = {}
-        for k, v in self.train_parameters.items():
-            parameters[k] = v[idx]
-
-        cross, plus = waveforms
-        polarizations = {"cross": cross, "plus": plus}
-
-        return polarizations, parameters
+    def training_dataset(self, background):
+        if self.num_train_waveforms < background.batch_size:
+            raise ValueError(
+                f"Waveform bank has {self.num_train_waveforms} training "
+                f"waveforms, fewer than batch_size={background.batch_size}"
+            )
+        return FileWaveformTrainingDataset(
+            background,
+            self.waveform_file,
+            self.parameter_names,
+            self.num_train_waveforms,
+        )

@@ -9,11 +9,34 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import h5py
 import pytest
 import torch
+import yaml
+from ml4gw.dataloading import InMemoryDataset
 
 from amplfi.train.data.datasets import FlowDataset
 from amplfi.train.data.waveforms.loader import WaveformLoader
+
+
+@pytest.fixture
+def waveform_bank(tmp_path):
+    path = tmp_path / "waveforms.h5"
+    signals = torch.randn(
+        36, 2, 1024, generator=torch.Generator().manual_seed(7)
+    )
+    signals *= 1e-22
+    parameters = {
+        "chirp_mass": torch.arange(36, dtype=torch.float32) + 20,
+        "mass_ratio": torch.linspace(0.5, 1, 36),
+    }
+    with h5py.File(path, "w") as file:
+        file.create_dataset(
+            "signals", data=signals.numpy(), chunks=(1, 2, 1024)
+        )
+        for name, values in parameters.items():
+            file[name] = values.numpy()
+    return path, signals, parameters
 
 
 class TestAmplfiFlowCLI:
@@ -74,7 +97,12 @@ class TestAmplfiFlowCLI:
         or not torch.distributed.is_gloo_available(),
         reason="Requires Gloo",
     )
-    def test_ddp_data(self, temp_dirs, create_mock_data):
+    @pytest.mark.parametrize(
+        "file_waveforms", [False, True], ids=["generated", "file"]
+    )
+    def test_ddp_data(
+        self, temp_dirs, create_mock_data, waveform_bank, file_waveforms
+    ):
         data_dir, out_dir = temp_dirs
         create_mock_data(data_dir)
         for path in (data_dir / "test" / "background").glob("*.hdf5"):
@@ -88,17 +116,35 @@ class TestAmplfiFlowCLI:
 
         script = Path(__file__).resolve()
         root = script.parents[3]
+        config_path = script.with_name("config.yaml")
+        if file_waveforms:
+            config = yaml.safe_load(config_path.read_text())
+            loader_path = f"{WaveformLoader.__module__}.WaveformLoader"
+            config["data"]["init_args"]["waveform_sampler"] = {
+                "class_path": loader_path,
+                "init_args": {
+                    "waveform_file": str(waveform_bank[0]),
+                    "val_frac": 0.25,
+                },
+            }
+            config_path = out_dir / "file-sampler.yaml"
+            config_path.write_text(yaml.safe_dump(config))
+            sampler_args = []
+        else:
+            sampler_args = [
+                "--data.init_args.waveform_sampler.init_args.num_val_waveforms=9"
+            ]
         result = subprocess.run(
             [
                 sys.executable,
                 str(script),
                 "fit",
-                f"--config={script.with_name('config.yaml')}",
+                f"--config={config_path}",
                 "--trainer.strategy=ddp",
                 "--trainer.devices=2",
                 "--trainer.num_sanity_val_steps=0",
                 "--data.init_args.max_num_workers=1",
-                "--data.init_args.waveform_sampler.init_args.num_val_waveforms=9",
+                *sampler_args,
             ],
             cwd=out_dir,
             env={
@@ -126,6 +172,20 @@ class TestAmplfiFlowCLI:
                     strict=True,
                 )
             )
+        if file_waveforms:
+            sampled = [
+                [
+                    json.loads(path.read_text())
+                    for path in sorted(out_dir.glob(f"bank-{rank}-*.json"))
+                ]
+                for rank in range(2)
+            ]
+            assert len(sampled[0]) == len(sampled[1]) == 4
+            for first, second in zip(*sampled, strict=True):
+                assert first != second
+                for batch in (first, second):
+                    assert len(set(batch)) == 4
+                    assert all(20 <= value < 47 for value in batch)
 
         for epoch in range(2):
             records = [
@@ -175,6 +235,7 @@ def test_training_seed(monkeypatch, world_size, rank):
             world_size=world_size, global_rank=rank, accelerator=None
         ),
         _base_seed=42,
+        waveform_sampler=Mock(),
         train_fnames=["a.hdf5", "b.hdf5"],
         sample_length=1,
         num_workers=1,
@@ -220,18 +281,106 @@ def test_single_device_validation_uses_original_rng():
         assert torch.equal(torch.get_rng_state(), expected_state)
 
 
-def test_file_sampler_loads_full_validation_set():
-    signals = torch.arange(12).reshape(3, 2, 2)
-    parameters = {"distance": torch.arange(3)}
-    data = SimpleNamespace(
-        num_train_waveforms=5,
-        load_signals=Mock(return_value=(signals, parameters)),
+@pytest.fixture
+def file_sampler(waveform_bank):
+    return WaveformLoader(
+        waveform_file=waveform_bank[0],
+        val_frac=0.25,
+        sample_rate=512,
+        kernel_length=1,
+        fduration=1,
+        inference_params=["chirp_mass", "mass_ratio", "dec", "psi", "phi"],
     )
-    cross, plus, params = WaveformLoader.get_val_waveforms(data)
-    data.load_signals.assert_called_once_with(5, None)
-    assert torch.equal(cross, signals[:, 0])
-    assert torch.equal(plus, signals[:, 1])
-    assert params is parameters
+
+
+def test_file_sampler_loads_full_validation_set(waveform_bank, file_sampler):
+    _, signals, parameters = waveform_bank
+    cross, plus, params = file_sampler.get_val_waveforms()
+    assert torch.equal(cross, signals[27:, 0])
+    assert torch.equal(plus, signals[27:, 1])
+    torch.testing.assert_close(
+        params, {k: v[27:] for k, v in parameters.items()}
+    )
+    with pytest.raises(NotImplementedError):
+        file_sampler.get_test_waveforms()
+
+
+def test_file_sampler_reads_only_batch_rows(monkeypatch, waveform_bank):
+    _, signals, parameters = waveform_bank
+    reads = []
+    getitem = h5py.Dataset.__getitem__
+
+    def track_read(dataset, selection):
+        reads.append((dataset.name, selection))
+        return getitem(dataset, selection)
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", track_read)
+    sampler = WaveformLoader(
+        waveform_file=waveform_bank[0],
+        val_frac=0.25,
+        sample_rate=512,
+        kernel_length=1,
+        fduration=1,
+        inference_params=[*parameters, "dec"],
+    )
+    assert not reads
+    torch.testing.assert_close(
+        sampler.get_fit_parameters(),
+        {k: v[:27] for k, v in parameters.items()},
+    )
+    assert reads == [(f"/{k}", slice(None, 27)) for k in parameters]
+    reads.clear()
+
+    background = InMemoryDataset(
+        torch.zeros(2, 2048),
+        kernel_size=1024,
+        batch_size=4,
+        batches_per_epoch=1,
+    )
+    raw, (cross, plus, params) = next(
+        iter(sampler.training_dataset(background))
+    )
+    selection = reads[0][1]
+    assert len(selection) == len(set(selection)) == 4
+    assert selection == sorted(selection)
+    assert all(0 <= index < 27 for index in selection)
+    assert reads == [(f"/{k}", selection) for k in ("signals", *parameters)]
+    assert raw.shape == (4, 2, 1024)
+    assert cross.device.type == plus.device.type == "cpu"
+    assert torch.equal(cross, signals[selection, 0])
+    assert torch.equal(plus, signals[selection, 1])
+    torch.testing.assert_close(
+        params, {k: v[selection] for k, v in parameters.items()}
+    )
+
+
+def test_file_sampler_keeps_epoch_length_with_multiple_workers(file_sampler):
+    background = InMemoryDataset(
+        torch.zeros(2, 2048),
+        kernel_size=1024,
+        batch_size=4,
+        batches_per_epoch=3,
+    )
+    loader = torch.utils.data.DataLoader(
+        file_sampler.training_dataset(background),
+        batch_size=None,
+        num_workers=2,
+    )
+    batches = list(loader)
+    assert len(batches) == len(loader) == 3
+    assert all(cross.shape == (4, 1024) for _, (cross, _, _) in batches)
+
+
+def test_file_sampler_rejects_wrong_signal_length(waveform_bank):
+    with pytest.raises(ValueError, match=r"expected signals of shape .*2048"):
+        WaveformLoader(
+            waveform_file=waveform_bank[0],
+            val_frac=0.25,
+            sample_rate=1024,
+            kernel_length=1,
+            fduration=1,
+            inference_params=[],
+        )
 
 
 def _ddp_probe():
@@ -250,7 +399,14 @@ def _ddp_probe():
     def record(self, batch, dataloader_idx):
         trainer = self.trainer
         if trainer.training:
-            [background] = batch
+            if isinstance(self.waveform_sampler, WaveformLoader):
+                background, (_, _, params) = batch
+                Path(
+                    f"bank-{trainer.global_rank}-{trainer.current_epoch}-"
+                    f"{trainer.global_step}.json"
+                ).write_text(json.dumps(params["chirp_mass"].tolist()))
+            else:
+                [background] = batch
             raw = digest(background)
         else:
             [cross, plus, params], [background] = batch
