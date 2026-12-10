@@ -1,9 +1,9 @@
-import random
 from pathlib import Path
 
 import h5py
+import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset, Sampler, get_worker_info
+from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from .sampler import WaveformSampler
 
@@ -18,48 +18,74 @@ def _read_waveforms(file, selection, parameter_names):
     return cross, plus, parameters
 
 
-class _WaveformDataset(Dataset):
-    def __init__(self, waveform_file, parameter_names, num_waveforms):
+class Hdf5WaveformLoader(IterableDataset):
+    """Read random contiguous chunks from the training prefix of the bank."""
+
+    def __init__(
+        self,
+        waveform_file,
+        parameter_names,
+        num_waveforms,
+        chunk_size,
+        chunks_per_epoch,
+    ):
         self.waveform_file = waveform_file
         self.parameter_names = parameter_names
         self.num_waveforms = num_waveforms
-        self._file = None
+        self.chunk_size = chunk_size
+        self.chunks_per_epoch = chunks_per_epoch
 
     def __len__(self):
-        return self.num_waveforms
-
-    def __getitem__(self, index):
-        cross, plus, parameters = self.__getitems__([index])
-        return cross[0], plus[0], {k: v[0] for k, v in parameters.items()}
-
-    def __getitems__(self, indices):
-        indices = sorted(indices)
-        if indices[0] < 0 or indices[-1] >= self.num_waveforms:
-            raise IndexError("Waveform index outside the training split")
-        if get_worker_info() is None:
-            with h5py.File(self.waveform_file, "r") as file:
-                return _read_waveforms(file, indices, self.parameter_names)
-        if self._file is None:
-            self._file = h5py.File(self.waveform_file, "r")
-        return _read_waveforms(self._file, indices, self.parameter_names)
-
-
-class _RandomWaveformSampler(Sampler):
-    def __init__(self, num_waveforms, batch_size, batches_per_epoch):
-        self.indices = range(num_waveforms)
-        self.batch_size = batch_size
-        self.batches_per_epoch = batches_per_epoch
+        return self.chunks_per_epoch
 
     def __iter__(self):
-        for _ in range(self.batches_per_epoch):
-            yield from random.sample(self.indices, self.batch_size)
+        num_chunks = self.chunks_per_epoch
+        worker = get_worker_info()
+        if worker is not None:
+            num_chunks, remainder = divmod(num_chunks, worker.num_workers)
+            num_chunks += worker.id < remainder
+        if not num_chunks:
+            return
+
+        max_start = self.num_waveforms - self.chunk_size
+        with h5py.File(self.waveform_file, "r") as file:
+            for _ in range(num_chunks):
+                start = np.random.randint(max_start + 1)
+                selection = slice(start, start + self.chunk_size)
+                yield _read_waveforms(file, selection, self.parameter_names)
+
+
+class ChunkedWaveformDataset(IterableDataset):
+    """Sample multiple training batches from each loaded waveform chunk."""
+
+    def __init__(
+        self, chunk_it, batch_size, batches_per_chunk, batches_per_epoch
+    ):
+        self.chunk_it = chunk_it
+        self.batch_size = batch_size
+        self.batches_per_chunk = batches_per_chunk
+        self.batches_per_epoch = batches_per_epoch
 
     def __len__(self):
-        return self.batch_size * self.batches_per_epoch
+        return min(
+            len(self.chunk_it) * self.batches_per_chunk, self.batches_per_epoch
+        )
 
-
-def _already_batched(batch):
-    return batch
+    def __iter__(self):
+        remaining = len(self)
+        if not remaining:
+            return
+        for cross, plus, parameters in self.chunk_it:
+            for _ in range(min(self.batches_per_chunk, remaining)):
+                idx = torch.randperm(len(cross))[: self.batch_size]
+                yield (
+                    cross[idx],
+                    plus[idx],
+                    {name: values[idx] for name, values in parameters.items()},
+                )
+                remaining -= 1
+            if not remaining:
+                break
 
 
 class WaveformLoader(WaveformSampler):
@@ -75,6 +101,10 @@ class WaveformLoader(WaveformSampler):
             int((kernel_length + fduration) * sample_rate) samples.
         val_frac:
             Fraction of waveforms to use for validation
+        chunk_size:
+            Number of consecutive training waveforms read together from disk.
+        chunks_per_epoch:
+            Number of random chunks available per rank each epoch.
     """
 
     def __init__(
@@ -82,11 +112,15 @@ class WaveformLoader(WaveformSampler):
         *args,
         waveform_file: Path,
         val_frac: float,
+        chunk_size: int,
+        chunks_per_epoch: int,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.val_frac = val_frac
         self.waveform_file = waveform_file
+        self.chunk_size = chunk_size
+        self.chunks_per_epoch = chunks_per_epoch
         self.parameter_names = [
             name
             for name in self.inference_params
@@ -108,6 +142,14 @@ class WaveformLoader(WaveformSampler):
                         f"{waveform_file}: expected parameter {name!r} "
                         f"with shape ({self.num_waveforms},)"
                     )
+
+        if not 0 < chunk_size <= self.num_train_waveforms:
+            raise ValueError(
+                f"chunk_size must be between 1 and {self.num_train_waveforms} "
+                f"(the number of training waveforms), got {chunk_size}"
+            )
+        if chunks_per_epoch <= 0:
+            raise ValueError("chunks_per_epoch must be positive")
 
     @property
     def num_val_waveforms(self):
@@ -138,23 +180,26 @@ class WaveformLoader(WaveformSampler):
     def train_dataloader(
         self, batch_size, batches_per_epoch, num_workers, pin_memory
     ):
-        if self.num_train_waveforms < batch_size:
+        if self.chunk_size < batch_size:
             raise ValueError(
-                f"Waveform bank has {self.num_train_waveforms} training "
-                f"waveforms, fewer than batch_size={batch_size}"
+                f"chunk_size={self.chunk_size} must be at least "
+                f"batch_size={batch_size}"
             )
-        dataset = _WaveformDataset(
+        dataset = Hdf5WaveformLoader(
             self.waveform_file,
             self.parameter_names,
             self.num_train_waveforms,
+            self.chunk_size,
+            self.chunks_per_epoch,
         )
-        return DataLoader(
+        chunk_loader = DataLoader(
             dataset,
-            sampler=_RandomWaveformSampler(
-                len(dataset), batch_size, batches_per_epoch
-            ),
-            batch_size=batch_size,
+            batch_size=None,
             num_workers=num_workers,
             pin_memory=pin_memory,
-            collate_fn=_already_batched,
+            persistent_workers=num_workers > 0,
+        )
+        batches_per_chunk = batches_per_epoch // self.chunks_per_epoch + 1
+        return ChunkedWaveformDataset(
+            chunk_loader, batch_size, batches_per_chunk, batches_per_epoch
         )

@@ -126,6 +126,8 @@ class TestAmplfiFlowCLI:
                 "init_args": {
                     "waveform_file": str(waveform_bank[0]),
                     "val_frac": 0.25,
+                    "chunk_size": 4,
+                    "chunks_per_epoch": 3,
                 },
             }
             config_path = out_dir / "file-sampler.yaml"
@@ -182,6 +184,10 @@ class TestAmplfiFlowCLI:
                 for rank in range(2)
             ]
             assert len(sampled[0]) == len(sampled[1]) == 4
+            assert any(
+                set(first) != set(second)
+                for first, second in zip(*sampled, strict=True)
+            )
             for first, second in zip(*sampled, strict=True):
                 assert first != second
                 for batch in (first, second):
@@ -287,6 +293,8 @@ def file_sampler(waveform_bank):
     return WaveformLoader(
         waveform_file=waveform_bank[0],
         val_frac=0.25,
+        chunk_size=8,
+        chunks_per_epoch=3,
         sample_rate=512,
         kernel_length=1,
         fduration=1,
@@ -306,7 +314,9 @@ def test_file_sampler_loads_full_validation_set(waveform_bank, file_sampler):
         file_sampler.get_test_waveforms()
 
 
-def test_file_sampler_reads_only_batch_rows(monkeypatch, waveform_bank):
+def test_file_sampler_reads_and_reuses_contiguous_chunks(
+    monkeypatch, waveform_bank
+):
     _, signals, parameters = waveform_bank
     reads = []
     getitem = h5py.Dataset.__getitem__
@@ -319,6 +329,8 @@ def test_file_sampler_reads_only_batch_rows(monkeypatch, waveform_bank):
     sampler = WaveformLoader(
         waveform_file=waveform_bank[0],
         val_frac=0.25,
+        chunk_size=8,
+        chunks_per_epoch=2,
         sample_rate=512,
         kernel_length=1,
         fduration=1,
@@ -332,19 +344,31 @@ def test_file_sampler_reads_only_batch_rows(monkeypatch, waveform_bank):
     assert reads == [(f"/{k}", slice(None, 27)) for k in parameters]
     reads.clear()
 
-    loader = sampler.train_dataloader(4, 1, num_workers=0, pin_memory=False)
-    cross, plus, params = next(iter(loader))
-    selection = reads[0][1]
-    assert len(selection) == len(set(selection)) == 4
-    assert selection == sorted(selection)
-    assert all(0 <= index < 27 for index in selection)
-    assert reads == [(f"/{k}", selection) for k in ("signals", *parameters)]
-    assert cross.device.type == plus.device.type == "cpu"
-    assert torch.equal(cross, signals[selection, 0])
-    assert torch.equal(plus, signals[selection, 1])
-    torch.testing.assert_close(
-        params, {k: v[selection] for k, v in parameters.items()}
-    )
+    loader = sampler.train_dataloader(4, 4, num_workers=0, pin_memory=False)
+    iterator = iter(loader)
+    for i in range(4):
+        cross, plus, params = next(iterator)
+        chunk = i // 3
+        selection = reads[3 * chunk][1]
+        assert 0 <= selection.start < selection.stop <= 27
+        assert selection.stop - selection.start == 8
+        assert len(reads) == 3 * (chunk + 1)
+        assert reads[3 * chunk :] == [
+            (f"/{k}", selection) for k in ("signals", *parameters)
+        ]
+        indices = params["chirp_mass"].long() - 20
+        assert len(indices.unique()) == 4
+        assert all(
+            selection.start <= index < selection.stop for index in indices
+        )
+        assert cross.device.type == plus.device.type == "cpu"
+        assert torch.equal(cross, signals[indices, 0])
+        assert torch.equal(plus, signals[indices, 1])
+        torch.testing.assert_close(
+            params, {k: v[indices] for k, v in parameters.items()}
+        )
+    with pytest.raises(StopIteration):
+        next(iterator)
 
 
 def test_file_sampler_keeps_epoch_length_with_multiple_workers(file_sampler):
@@ -354,9 +378,14 @@ def test_file_sampler_keeps_epoch_length_with_multiple_workers(file_sampler):
         batch_size=4,
         batches_per_epoch=3,
     )
+    waveforms = file_sampler.train_dataloader(
+        4, 3, num_workers=2, pin_memory=False
+    )
+    assert waveforms.chunk_it.persistent_workers
+    assert len(list(waveforms.chunk_it)) == file_sampler.chunks_per_epoch
     loader = ZippedDataset(
         torch.utils.data.DataLoader(background, num_workers=2),
-        file_sampler.train_dataloader(4, 3, num_workers=2, pin_memory=False),
+        waveforms,
     )
     batches = list(loader)
     assert len(batches) == len(loader) == 3
@@ -371,11 +400,40 @@ def test_file_sampler_rejects_wrong_signal_length(waveform_bank):
         WaveformLoader(
             waveform_file=waveform_bank[0],
             val_frac=0.25,
+            chunk_size=8,
+            chunks_per_epoch=3,
             sample_rate=1024,
             kernel_length=1,
             fduration=1,
             inference_params=[],
         )
+
+
+@pytest.mark.parametrize(
+    "chunk_size,chunks_per_epoch,message",
+    [(28, 2, "number of training waveforms"), (8, 0, "must be positive")],
+)
+def test_file_sampler_rejects_invalid_chunk_options(
+    waveform_bank, chunk_size, chunks_per_epoch, message
+):
+    with pytest.raises(ValueError, match=message):
+        WaveformLoader(
+            waveform_file=waveform_bank[0],
+            val_frac=0.25,
+            chunk_size=chunk_size,
+            chunks_per_epoch=chunks_per_epoch,
+            sample_rate=512,
+            kernel_length=1,
+            fduration=1,
+            inference_params=[],
+        )
+
+
+def test_file_sampler_rejects_chunk_smaller_than_batch(file_sampler):
+    with pytest.raises(
+        ValueError, match="chunk_size=8 must be at least batch_size=9"
+    ):
+        file_sampler.train_dataloader(9, 3, num_workers=0, pin_memory=False)
 
 
 def _ddp_probe():
