@@ -1,11 +1,9 @@
 import random
-from itertools import islice
 from pathlib import Path
 
 import h5py
 import torch
-from ml4gw.dataloading import InMemoryDataset
-from torch.utils.data import IterableDataset, get_worker_info
+from torch.utils.data import DataLoader, Dataset, Sampler, get_worker_info
 
 from .sampler import WaveformSampler
 
@@ -20,35 +18,48 @@ def _read_waveforms(file, selection, parameter_names):
     return cross, plus, parameters
 
 
-class FileWaveformTrainingDataset(IterableDataset):
-    def __init__(
-        self, background, waveform_file, parameter_names, num_waveforms
-    ):
-        self.background = background
+class _WaveformDataset(Dataset):
+    def __init__(self, waveform_file, parameter_names, num_waveforms):
         self.waveform_file = waveform_file
         self.parameter_names = parameter_names
         self.num_waveforms = num_waveforms
+        self._file = None
 
     def __len__(self):
-        return len(self.background)
+        return self.num_waveforms
+
+    def __getitem__(self, index):
+        cross, plus, parameters = self.__getitems__([index])
+        return cross[0], plus[0], {k: v[0] for k, v in parameters.items()}
+
+    def __getitems__(self, indices):
+        indices = sorted(indices)
+        if indices[0] < 0 or indices[-1] >= self.num_waveforms:
+            raise IndexError("Waveform index outside the training split")
+        if get_worker_info() is None:
+            with h5py.File(self.waveform_file, "r") as file:
+                return _read_waveforms(file, indices, self.parameter_names)
+        if self._file is None:
+            self._file = h5py.File(self.waveform_file, "r")
+        return _read_waveforms(self._file, indices, self.parameter_names)
+
+
+class _RandomWaveformSampler(Sampler):
+    def __init__(self, num_waveforms, batch_size, batches_per_epoch):
+        self.indices = range(num_waveforms)
+        self.batch_size = batch_size
+        self.batches_per_epoch = batches_per_epoch
 
     def __iter__(self):
-        background = iter(self.background)
-        worker = get_worker_info()
-        # Unlike the HDF5 background loader, InMemoryDataset isn't sharded.
-        if worker is not None and isinstance(self.background, InMemoryDataset):
-            batches, remainder = divmod(len(self), worker.num_workers)
-            background = islice(background, batches + (worker.id < remainder))
+        for _ in range(self.batches_per_epoch):
+            yield from random.sample(self.indices, self.batch_size)
 
-        with h5py.File(self.waveform_file, "r") as file:
-            for batch in background:
-                indices = sorted(
-                    random.sample(range(self.num_waveforms), len(batch))
-                )
-                yield (
-                    batch,
-                    _read_waveforms(file, indices, self.parameter_names),
-                )
+    def __len__(self):
+        return self.batch_size * self.batches_per_epoch
+
+
+def _already_batched(batch):
+    return batch
 
 
 class WaveformLoader(WaveformSampler):
@@ -124,15 +135,26 @@ class WaveformLoader(WaveformSampler):
                 for name in self.parameter_names
             }
 
-    def training_dataset(self, background):
-        if self.num_train_waveforms < background.batch_size:
+    def train_dataloader(
+        self, batch_size, batches_per_epoch, num_workers, pin_memory
+    ):
+        if self.num_train_waveforms < batch_size:
             raise ValueError(
                 f"Waveform bank has {self.num_train_waveforms} training "
-                f"waveforms, fewer than batch_size={background.batch_size}"
+                f"waveforms, fewer than batch_size={batch_size}"
             )
-        return FileWaveformTrainingDataset(
-            background,
+        dataset = _WaveformDataset(
             self.waveform_file,
             self.parameter_names,
             self.num_train_waveforms,
+        )
+        return DataLoader(
+            dataset,
+            sampler=_RandomWaveformSampler(
+                len(dataset), batch_size, batches_per_epoch
+            ),
+            batch_size=batch_size,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            collate_fn=_already_batched,
         )

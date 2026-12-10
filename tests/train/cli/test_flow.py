@@ -16,6 +16,7 @@ import yaml
 from ml4gw.dataloading import InMemoryDataset
 
 from amplfi.train.data.datasets import FlowDataset
+from amplfi.train.data.utils.utils import ZippedDataset
 from amplfi.train.data.waveforms.loader import WaveformLoader
 
 
@@ -331,21 +332,13 @@ def test_file_sampler_reads_only_batch_rows(monkeypatch, waveform_bank):
     assert reads == [(f"/{k}", slice(None, 27)) for k in parameters]
     reads.clear()
 
-    background = InMemoryDataset(
-        torch.zeros(2, 2048),
-        kernel_size=1024,
-        batch_size=4,
-        batches_per_epoch=1,
-    )
-    raw, (cross, plus, params) = next(
-        iter(sampler.training_dataset(background))
-    )
+    loader = sampler.train_dataloader(4, 1, num_workers=0, pin_memory=False)
+    cross, plus, params = next(iter(loader))
     selection = reads[0][1]
     assert len(selection) == len(set(selection)) == 4
     assert selection == sorted(selection)
     assert all(0 <= index < 27 for index in selection)
     assert reads == [(f"/{k}", selection) for k in ("signals", *parameters)]
-    assert raw.shape == (4, 2, 1024)
     assert cross.device.type == plus.device.type == "cpu"
     assert torch.equal(cross, signals[selection, 0])
     assert torch.equal(plus, signals[selection, 1])
@@ -361,14 +354,16 @@ def test_file_sampler_keeps_epoch_length_with_multiple_workers(file_sampler):
         batch_size=4,
         batches_per_epoch=3,
     )
-    loader = torch.utils.data.DataLoader(
-        file_sampler.training_dataset(background),
-        batch_size=None,
-        num_workers=2,
+    loader = ZippedDataset(
+        torch.utils.data.DataLoader(background, num_workers=2),
+        file_sampler.train_dataloader(4, 3, num_workers=2, pin_memory=False),
     )
     batches = list(loader)
     assert len(batches) == len(loader) == 3
-    assert all(cross.shape == (4, 1024) for _, (cross, _, _) in batches)
+    for (raw,), (cross, plus, parameters) in batches:
+        assert raw.shape == (4, 2, 1024)
+        assert cross.shape == plus.shape == (4, 1024)
+        assert len(set(parameters["chirp_mass"].tolist())) == 4
 
 
 def test_file_sampler_rejects_wrong_signal_length(waveform_bank):
@@ -400,7 +395,7 @@ def _ddp_probe():
         trainer = self.trainer
         if trainer.training:
             if isinstance(self.waveform_sampler, WaveformLoader):
-                background, (_, _, params) = batch
+                [background], (_, _, params) = batch
                 Path(
                     f"bank-{trainer.global_rank}-{trainer.current_epoch}-"
                     f"{trainer.global_step}.json"

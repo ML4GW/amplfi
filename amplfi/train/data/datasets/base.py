@@ -510,11 +510,15 @@ class AmplfiDataset(pl.LightningDataModule):
         background = next(iter(dataset))
         return background
 
-    def prepare_training_batch(self, batch):
+    def prepare_training_batch(self, batch, device=None):
         if isinstance(self.waveform_sampler, WaveformLoader):
-            background, (cross, plus, parameters) = batch
+            if device is not None:
+                batch = self.transfer_batch_to_device(batch, device, 0)
+            [background], (cross, plus, parameters) = batch
         else:
             [background] = batch
+            if device is not None:
+                background = background.to(device)
             cross, plus, parameters = self.waveform_sampler.sample(background)
         return background, cross, plus, parameters
 
@@ -597,16 +601,17 @@ class AmplfiDataset(pl.LightningDataModule):
         pin_memory = isinstance(
             self.trainer.accelerator, pl.accelerators.CUDAAccelerator
         )
-        if isinstance(self.waveform_sampler, WaveformLoader):
-            return torch.utils.data.DataLoader(
-                self.waveform_sampler.training_dataset(dataset),
-                batch_size=None,
-                num_workers=self.num_workers,
-                pin_memory=pin_memory,
-            )
         dataloader = torch.utils.data.DataLoader(
             dataset, num_workers=self.num_workers, pin_memory=pin_memory
         )
+        if isinstance(self.waveform_sampler, WaveformLoader):
+            waveform_dataloader = self.waveform_sampler.train_dataloader(
+                self.hparams.batch_size,
+                self.hparams.batches_per_epoch,
+                self.num_workers,
+                pin_memory,
+            )
+            return ZippedDataset(dataloader, waveform_dataloader)
         return dataloader
 
     def val_dataloader(self):
