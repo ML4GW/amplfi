@@ -133,6 +133,9 @@ def chirp_distance_prior():
 def make_flow_dataset(
     tmp_path, monkeypatch, create_mock_data, chirp_distance_prior
 ):
+    """Fixture for a FlowDataset with TaylorF2 waveforms
+    reusing the create_mock_data fixture to generate mock data files.
+    The `rank` is a proxy to seed the different ranks during DDP."""
     sample_rate = 512
     duration = 8
     seed = 42
@@ -149,6 +152,9 @@ def make_flow_dataset(
         },
         conversion_function=aligned_to_lalsimulation_parameters,
     )
+    # setting these in monkeypatch so that after the test,
+    # the global seed is restored to its original value and
+    # does not affect other tests
     monkeypatch.setenv("PL_GLOBAL_SEED", str(seed))
     monkeypatch.setenv("PL_SEED_WORKERS", "0")
 
@@ -186,6 +192,7 @@ def make_flow_dataset(
             max_num_workers=0,
             seed=seed,
         )
+        # mocking the trainer with the rank
         data.trainer = SimpleNamespace(
             world_size=2,
             global_rank=rank,
@@ -196,8 +203,11 @@ def make_flow_dataset(
             validating=False,
             testing=False,
         )
+        # patch calls to torch.distributed
         monkeypatch.setattr(data, "get_world_size_and_rank", lambda: (2, rank))
         return data
 
+    # the isolate_rng context ensure that
+    # seeds set in this fixture are undone on completetion.
     with isolate_rng():
         yield make
