@@ -4,27 +4,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from ml4gw.distributions import UniformChirpDistance
 from torch.distributions import Uniform
 
 from amplfi.train.models.flow import FlowModel
-from amplfi.train.prior import AmplfiPrior
-
-
-CHIRP_MASS_MIN, CHIRP_MASS_MAX = 1, 3
-CHIRP_DISTANCE_MIN, CHIRP_DISTANCE_MAX = 10, 500
-REFERENCE_CHIRP_MASS = 1.4
-
-
-@pytest.fixture
-def chirp_distance_prior():
-    distribution = UniformChirpDistance(
-        Uniform(CHIRP_MASS_MIN, CHIRP_MASS_MAX),
-        minimum=CHIRP_DISTANCE_MIN,
-        maximum=CHIRP_DISTANCE_MAX,
-        reference_chirp_mass=REFERENCE_CHIRP_MASS,
-    )
-    return AmplfiPrior({"chirp_mass": distribution})
 
 
 @pytest.fixture
@@ -75,10 +57,13 @@ def flow_valid_case(tmp_path, monkeypatch, chirp_distance_prior):
 
     keep = [0, 4]
     expected_samples = samples[keep]
+    distribution = chirp_distance_prior.chirp_distance
+    mass = distribution.chirp_mass
     log_prior = (
-        -math.log(CHIRP_MASS_MAX - CHIRP_MASS_MIN)
-        - math.log(CHIRP_DISTANCE_MAX - CHIRP_DISTANCE_MIN)
-        - (5 / 6) * torch.log(expected_samples[:, 0] / REFERENCE_CHIRP_MASS)
+        -math.log(mass.high - mass.low)
+        - math.log(distribution.maximum - distribution.minimum)
+        - (5 / 6)
+        * torch.log(expected_samples[:, 0] / distribution.reference_chirp_mass)
     )
     expected = torch.column_stack(
         (expected_samples, flow_log_prob[keep], log_prior)
