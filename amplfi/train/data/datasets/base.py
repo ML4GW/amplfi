@@ -551,6 +551,9 @@ class AmplfiDataset(pl.LightningDataModule):
         if self.trainer.world_size > 1:
             # when on >1 device, seed each rank
             # differently to avoid each rank loading the same data
+            # FIXME: the batches can repeat if the dataloder is
+            # is reloaded during training.
+            # We currently don't reload the dataloader.
             seed = self._base_seed + self.trainer.global_rank
             pl.seed_everything(seed, workers=True)
 
