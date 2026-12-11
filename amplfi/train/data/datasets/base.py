@@ -13,7 +13,6 @@ from ...augmentations import AsdEstimator, WaveformProjector
 from ..utils import fs as fs_utils
 from ..utils.utils import ZippedDataset
 from amplfi.train.prior import ParameterTransformer
-from ..waveforms.loader import WaveformLoader
 from ..waveforms.sampler import WaveformSampler
 import numpy as np
 from pathlib import Path
@@ -393,13 +392,8 @@ class AmplfiDataset(pl.LightningDataModule):
     def fit_scaler(self):
         scaler = ChannelWiseScaler(self.num_params)
         parameters = self.waveform_sampler.get_fit_parameters()
-        if not parameters and isinstance(
-            self.waveform_sampler, WaveformLoader
-        ):
-            template = torch.empty(self.waveform_sampler.num_train_waveforms)
-        else:
-            template = next(iter(parameters.values()))
-        dec, psi, phi = self.sample_extrinsic(template)
+        key = list(parameters.keys())[0]
+        dec, psi, phi = self.sample_extrinsic(parameters[key])
         parameters["dec"] = dec
         parameters["psi"] = psi
         parameters["phi"] = phi
@@ -452,11 +446,7 @@ class AmplfiDataset(pl.LightningDataModule):
                     params.append(torch.Tensor(parameters[k]))
 
             self.val_waveforms = torch.stack([cross, plus], dim=0)
-            self.val_parameters = (
-                torch.column_stack(params)
-                if params
-                else cross.new_empty((len(cross), 0))
-            )
+            self.val_parameters = torch.column_stack(params)
 
         elif stage == "test":
             (
@@ -510,24 +500,6 @@ class AmplfiDataset(pl.LightningDataModule):
         background = next(iter(dataset))
         return background
 
-    def _prepare_training_batch(self, batch, device=None):
-        """This is called inside of `on_after_batch_transfer`"""
-        if isinstance(self.waveform_sampler, WaveformLoader):
-            # this is the route taken when loading from disk
-            if device is not None:
-                batch = self.transfer_batch_to_device(batch, device, 0)
-            [background], (cross, plus, parameters) = batch
-            cross, plus = self.waveform_sampler.to_time_domain(
-                cross, plus, parameters
-            )
-        else:
-            # when generating waveforms on-the-fly
-            [background] = batch  # batch already on GPU
-            if device is not None:
-                background = background.to(device)
-            cross, plus, parameters = self.waveform_sampler.sample(background)
-        return background, cross, plus, parameters
-
     def on_after_batch_transfer(
         self, batch, _
     ) -> tuple[Tensor, Tensor, dict[str, Tensor], Tensor]:
@@ -539,8 +511,10 @@ class AmplfiDataset(pl.LightningDataModule):
         Use this to do on-device augmentation/preprocessing
         """
         if self.trainer.training:
+            [batch] = batch
+            cross, plus, parameters = self.waveform_sampler.sample(batch)
             strain, asds, parameters, snrs = self.inject(
-                *self._prepare_training_batch(batch)
+                batch, cross, plus, parameters
             )
 
         elif self.trainer.validating or self.trainer.sanity_checking:
@@ -612,15 +586,6 @@ class AmplfiDataset(pl.LightningDataModule):
         dataloader = torch.utils.data.DataLoader(
             dataset, num_workers=self.num_workers, pin_memory=pin_memory
         )
-        if isinstance(self.waveform_sampler, WaveformLoader):
-            # in case of of loading waveforms from disk
-            waveform_dataloader = self.waveform_sampler.train_dataloader(
-                self.hparams.batch_size,
-                self.hparams.batches_per_epoch,
-                self.num_workers,
-                pin_memory,
-            )
-            return ZippedDataset(dataloader, waveform_dataloader)
         return dataloader
 
     def val_dataloader(self):

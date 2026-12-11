@@ -40,8 +40,10 @@ class SimilarityDataset(AmplfiDataset):
         self, batch, _
     ) -> tuple[Tensor, Tensor, dict[str, Tensor], Tensor]:
         if self.trainer.training:
+            [batch] = batch
+            cross, plus, parameters = self.waveform_sampler.sample(batch)
             [X_ref, X_aug], asds, parameters = self.inject(
-                *self._prepare_training_batch(batch)
+                batch, cross, plus, parameters
             )
 
         elif self.trainer.validating or self.trainer.sanity_checking:

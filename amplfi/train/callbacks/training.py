@@ -48,9 +48,12 @@ class SaveAugmentedBatch(pl.Callback):
 
             # build and save an example training batch
             # and parameters to disk
-            batch = next(iter(trainer.train_dataloader))
+            [X] = next(iter(trainer.train_dataloader))
+            X = X.to(device)
+
+            cross, plus, parameters = datamodule.waveform_sampler.sample(X)
             strain, asds, parameters, snrs = datamodule.inject(
-                *datamodule._prepare_training_batch(batch, device)
+                X, cross, plus, parameters
             )
 
             # save an example validation batch
@@ -122,9 +125,12 @@ class SaveAugmentedSimilarityBatch(pl.Callback):
             device = pl_module.device
             # build and save an example training batch
             # and parameters to disk
-            batch = next(iter(trainer.train_dataloader))
+            [X] = next(iter(trainer.train_dataloader))
+            X = X.to(device)
+
+            cross, plus, parameters = datamodule.waveform_sampler.sample(X)
             [ref, aug], asds, parameters = datamodule.inject(
-                *datamodule._prepare_training_batch(batch, device)
+                X, cross, plus, parameters
             )
 
             save_dir = trainer.logger.log_dir or trainer.logger.save_dir
