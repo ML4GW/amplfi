@@ -129,7 +129,7 @@ class AmplfiDataset(pl.LightningDataModule):
         # lightning calls this in the `trainer`, but
         # I found that our testing parameters were different
         # even when using the same seed
-        pl.seed_everything(seed)
+        self._base_seed = pl.seed_everything(seed)
         self.save_hyperparameters(ignore=["waveform_sampler"])
         self.init_logging(verbose)
         self.waveform_sampler = waveform_sampler
@@ -437,9 +437,7 @@ class AmplfiDataset(pl.LightningDataModule):
         # get_val_waveforms should be implemented by waveform_sampler object
         if stage in ["fit", "validate"]:
             self._logger.info("Loading waveforms for validation")
-            cross, plus, parameters = self.waveform_sampler.get_val_waveforms(
-                rank, world_size
-            )
+            cross, plus, parameters = self.waveform_sampler.get_val_waveforms()
             self.val_background = self.load_val_background(cross.shape[0])
             self._logger.info(f"Loaded {len(cross)} waveforms for validation")
             params = []
@@ -550,6 +548,15 @@ class AmplfiDataset(pl.LightningDataModule):
     # ================================================ #
 
     def train_dataloader(self):
+        if self.trainer.world_size > 1:
+            # when on >1 device, seed each rank
+            # differently to avoid each rank loading the same data
+            # FIXME: the batches can repeat if the dataloder is
+            # is reloaded during training.
+            # We currently don't reload the dataloader.
+            seed = self._base_seed + self.trainer.global_rank
+            pl.seed_everything(seed, workers=True)
+
         # if we only have one training file
         # load it into memory and use InMemoryDataset
         if len(self.train_fnames) == 1:
