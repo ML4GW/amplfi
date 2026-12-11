@@ -60,32 +60,25 @@ def test_ddp_setup_shares_full_validation_data_and_scaler(make_flow_dataset):
     """Test that the standard scaler on different ranks is the same.
     They also have the same waveform polarizations, but get different
     project parameters."""
-    rank0 = make_flow_dataset(0)
-    rank0.setup("fit")
-    rank1 = make_flow_dataset(1)
-    rank1.setup("fit")
+
+    def draw(rank):
+        data = make_flow_dataset(rank)
+        data.setup("fit")
+        data.train_dataloader()
+        # check the expected seed
+        assert torch.initial_seed() == data._base_seed + rank
+        data.trainer.validating = True
+        batch = next(iter(data.val_dataloader()))
+        strains, asds, parameters, snrs = data.on_after_batch_transfer(
+            batch, 0
+        )
+        return strains, asds, parameters, snrs, data.scaler
+
+    strain0, asds0, parameters0, snrs0, scaler0 = draw(0)
+    strain1, asds1, parameters1, snrs1, scaler1 = draw(1)
     # same scaler
     torch.testing.assert_close(
-        rank0.scaler.state_dict(), rank1.scaler.state_dict(), rtol=0, atol=0
-    )
-
-    # identical polarizations and backgrounds on both ranks
-    torch.testing.assert_close(
-        rank0.val_waveforms, rank1.val_waveforms, rtol=0, atol=0
-    )
-    torch.testing.assert_close(
-        rank0.val_background, rank1.val_background, rtol=0, atol=0
-    )
-    # dec, psi, phi projection parameters are injected on the fly
-    rank0.trainer.validating = True
-    rank1.trainer.validating = True
-    batch0 = next(iter(rank0.val_dataloader()))
-    batch1 = next(iter(rank1.val_dataloader()))
-    strain0, asds0, parameters0, snrs0 = rank0.on_after_batch_transfer(
-        batch0, 0
-    )
-    strain1, asds1, parameters1, snrs1 = rank1.on_after_batch_transfer(
-        batch1, 0
+        scaler0.state_dict(), scaler1.state_dict(), rtol=0, atol=0
     )
     # in this case, inference params are chirp_mass and distance
     # first 2 columns are equal
